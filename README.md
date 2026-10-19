@@ -209,6 +209,19 @@ actual PCB outline; panel-rail pads outside that contour are excluded.
   default checks all source changes without creating a variant. Set `apply=True`
   to create the target variant. Missing components block by default; set
   `allow_missing=True` only after reviewing `skipped_designators`.
+- `extend_project_variant_material(source_project, target_project, variant_name,
+  library_reference, apply=False)`: Extend an existing variant to missing
+  instances of one exact base material in the target. This is a separate dry-run
+  step after copying by designator. It requires **every** source instance of that
+  library reference to have the same base comment/footprint and identical fitted
+  material overrides. Partial or conflicting source substitutions cannot become
+  a global material rule. Conflicting existing target overrides also block the
+  operation. Matching overrides are preserved; only missing ones are appended.
+- `get_project_variant_materials(project_name, variant_name,
+  library_reference_prefix)`: Audit all compiled components in a material family,
+  including those with **no override**. Returns base and effective Comment,
+  calculated PartNumber where overridden, and the project's active variant label.
+  Use this to verify that a material substitution covers the full target BOM.
 
 The implementation is in `server/AltiumScript/project_variants.pas`, registered in
 `Altium_API.PrjScr`, with MCP wrappers in `server/main.py`. It uses open projects
@@ -235,15 +248,29 @@ Example MCP arguments, first for preflight and then for applying reviewed skips:
 {"source_project":"BoardA","target_project":"BoardB","variant_name":"ExampleVariant","allow_missing":true,"apply":true}
 ```
 
+After the initial copy, use these MCP arguments for the extension and audit:
+
+```json
+{"source_project":"BoardA","target_project":"BoardB","variant_name":"ExampleVariant","library_reference":"ExampleFuse"}
+{"source_project":"BoardA","target_project":"BoardB","variant_name":"ExampleVariant","library_reference":"ExampleFuse","apply":true}
+{"project_name":"BoardB","variant_name":"ExampleVariant","library_reference_prefix":"ExampleFuse"}
+```
+
+Run these through `extend_project_variant_material` (first two) and
+`get_project_variant_materials` (third). After extension, the target intentionally
+has more override records than the source. Repeating the exact-designator copier
+can therefore report a conflict; repeat the material-extension preflight to check
+its idempotence instead.
+
 **Save-state recovery:** These tools issue no save command. Keep Altium open for
 inspection. On the tested AD26 project server, `SetModified(True)` did not make
-`GetModified` return true even though the live variant and all 28 overrides were
+`GetModified` return true even though the live variant and its overrides were
 present. Responses therefore expose `target_modified` and a `save_state_warning`
 when persistence cannot be confirmed. A successful live readback does not prove
 that the project is saved. Report this ambiguity; do not restart/close Altium,
 save, or accept a save-copy prompt without the user's explicit instruction.
 
-Existing MCP connections may need a **server reconnect** to discover the two new
+Existing MCP connections may need a **server reconnect** to discover the new
 tool names; Altium itself does not need a restart. Until reconnection, the existing
 `move_pcb_library_mechanical_layers` tool can carry one project maintenance command
 in `layer_moves`, with `exclude_footprint_names=[]`:
@@ -252,6 +279,9 @@ in `layer_moves`, with `exclude_footprint_names=[]`:
 PROJECT_VARIANTS_INSPECT|BoardB
 PROJECT_VARIANT_MATERIALS|BoardA|BoardB|ExampleVariant|TRUE|DRY_RUN
 PROJECT_VARIANT_MATERIALS|BoardA|BoardB|ExampleVariant|TRUE|APPLY
+PROJECT_VARIANT_EXTEND_MATERIAL|BoardA|BoardB|ExampleVariant|ExampleFuse|DRY_RUN
+PROJECT_VARIANT_EXTEND_MATERIAL|BoardA|BoardB|ExampleVariant|ExampleFuse|APPLY
+PROJECT_VARIANT_EFFECTIVE_MATERIALS|BoardB|ExampleVariant|ExampleFuse
 ```
 
 The parser dispatches these commands before PCB-library operations. The dedicated

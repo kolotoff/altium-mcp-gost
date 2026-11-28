@@ -122,7 +122,7 @@ internal sealed partial class EditorCommands
         string[] fields = SplitLibraryMaintenance(row);
         string command = LibraryKey(fields[0]);
         if (fields.Length == 1 && command == "3D_BODY_DUMP")
-            throw new CommandUnavailable("The installed SDK cannot read the legacy scalar STEP snap anchor.");
+            return ReadLibraryBodyDump(parameters, markNativeStarted);
         if (LibraryKey(row) is "SAVE_DOCUMENT_CONFIRMED" or "SAVE_DOCUMENT|CONFIRMED")
             return SaveLibraryEditorDocument(markNativeStarted);
         if (fields.Length == 1 && command is "PCB_UNDO" or "PCB_CANCEL" or "PCB_POSTPROCESS")

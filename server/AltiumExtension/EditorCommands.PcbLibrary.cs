@@ -159,7 +159,7 @@ internal sealed partial class EditorCommands
     }
 
     private static IEnumerable<IPCB_Primitive> PcbLibraryPrimitives(IPCB_LibComponent footprint,
-        IPCB_GroupIterator iterator, TObjectId? objectId = null)
+        IPCB_GroupIterator iterator, TObjectId? objectId = null, bool allLayers = false)
     {
         try
         {
@@ -167,6 +167,8 @@ internal sealed partial class EditorCommands
                 iterator.AddFilter_ObjectSet(new TObjectSet(id));
             else
                 iterator.SetState_FilterAll();
+            if (allLayers)
+                iterator.AddFilter_AllLayers();
             for (var item = iterator.FirstPCBObject(); item is not null; item = iterator.NextPCBObject())
                 yield return item;
         }

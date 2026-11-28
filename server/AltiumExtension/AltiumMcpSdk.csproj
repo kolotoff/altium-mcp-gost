@@ -10,6 +10,13 @@
     <GenerateRuntimeConfigurationFiles>false</GenerateRuntimeConfigurationFiles>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
   </PropertyGroup>
+  <PropertyGroup Condition="'$(Configuration)' == 'Debug' And '$(HotReloadModulePath)' != ''">
+    <DefineConstants>$(DefineConstants);ALTIUM_MCP_HOT_RELOAD</DefineConstants>
+    <!-- The official load context shares Altium.* assemblies from the installed host context. -->
+    <AssemblyName>Altium.McpSdk</AssemblyName>
+    <!-- The pinned upstream source package was authored without nullable flow analysis. -->
+    <Nullable>annotations</Nullable>
+  </PropertyGroup>
   <ItemGroup>
     <Reference Include="Altium.SDK">
       <HintPath>$(AltiumSystemDir)/Altium.SDK.dll</HintPath>
@@ -20,6 +27,17 @@
       <Private>false</Private>
     </Reference>
     <None Update="AltiumMcpSdk.ins;AltiumMcpSdk.rcs" CopyToOutputDirectory="PreserveNewest" />
+    <Compile Remove="HotReload/**/*.cs" />
+  </ItemGroup>
+  <ItemGroup Condition="'$(Configuration)' == 'Debug' And '$(HotReloadModulePath)' != ''">
+    <Using Remove="System.Windows.Forms" />
+    <PackageReference Include="Altium.Designer.HotReload" Version="1.0.1" ExcludeAssets="build;buildTransitive"
+                      GeneratePathProperty="true" PrivateAssets="all" />
+    <Compile Include="$(PkgAltium_Designer_HotReload)/src/*.cs" Link="HotReload/Upstream/%(Filename)%(Extension)" />
+    <Compile Remove="EditorCommands*.cs;DirectEditorDispatch.cs" />
+    <Compile Include="HotReload/HotEditorDispatch.cs" />
+    <AssemblyMetadata Include="AltiumMcpHotReloadModulePath" Value="$(HotReloadModulePath)" />
+    <InternalsVisibleTo Include="AltiumMcpSdk.Impl" />
   </ItemGroup>
   <Target Name="CheckAltiumSdk" BeforeTargets="ResolveAssemblyReferences">
     <Error Condition="!Exists('$(AltiumSystemDir)/Altium.SDK.dll') Or !Exists('$(AltiumSystemDir)/Altium.SDK.Interfaces.dll')"

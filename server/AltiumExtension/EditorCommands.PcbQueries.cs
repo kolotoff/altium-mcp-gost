@@ -10,13 +10,8 @@ namespace AltiumMcpSdk;
 internal sealed partial class EditorCommands
 {
     private sealed record QueryArea(int Left, int Bottom, int Right, int Top);
-    private sealed record SavedQuerySelection(IPCB_Board Board, List<IPCB_Primitive> Objects)
-    {
-        internal bool FilterNeedsClear { get; set; }
-    }
-
     private readonly Dictionary<string, SavedQuerySelection> savedQuerySelections =
-        new(StringComparer.OrdinalIgnoreCase);
+        querySelections ?? new(StringComparer.OrdinalIgnoreCase);
 
     private object ReadPcbQuery(JsonElement parameters, Action markNativeStarted)
     {

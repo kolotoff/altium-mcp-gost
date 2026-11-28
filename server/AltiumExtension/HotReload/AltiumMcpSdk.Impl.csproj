@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>$(AltiumTargetFramework)</TargetFramework>
+    <TargetFramework Condition="'$(AltiumTargetFramework)' == ''">net8.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <UseWPF>true</UseWPF>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+    <DebugType>embedded</DebugType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="Altium.McpSdk" HintPath="$(AltiumMcpHotReloadBootstrap)" Private="false" />
+    <Reference Include="Altium.SDK" HintPath="$(AltiumSystemDir)/Altium.SDK.dll" Private="false" />
+    <Reference Include="Altium.SDK.Interfaces" HintPath="$(AltiumSystemDir)/Altium.SDK.Interfaces.dll" Private="false" />
+    <Compile Remove="HotEditorDispatch.cs" />
+    <Compile Include="../EditorCommands*.cs;../DirectEditorDispatch.cs" />
+    <AssemblyMetadata Include="AltiumMcpDevelopmentBuild" Value="$(HotReloadBuildLabel)" />
+  </ItemGroup>
+</Project>

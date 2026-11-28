@@ -13,35 +13,150 @@ internal sealed partial class EditorCommands
     private object? TryExtendedPcbLibraryMaintenance(JsonElement parameters, Action markNativeStarted)
     {
         string[] commands = LibraryStringArray(parameters, "layer_moves");
-        // The resident dispatcher gives different tokens different priorities.
-        // Route a complete single-command request without changing mixed dispatch.
-        if (commands.Length != 1)
+        if (commands.Length == 1)
+            return RunPcbLibraryMaintenance(parameters, commands[0], markNativeStarted);
+
+        // Match the ordered Find... checks of MovePCBLibraryMechanicalLayers in pcb_utils.pas.
+        // OrderBy is stable, so the first eligible row wins within one command family.
+        (string Row, string[] Fields, int Priority) selected;
+        try
+        {
+            selected = commands.Select(row => (Row: row, Fields: SplitLibraryMaintenance(row)))
+                .Select(item => (item.Row, item.Fields, Priority: LibraryMaintenancePriority(item.Row, item.Fields[0])))
+                .Where(item => item.Priority > 0).OrderBy(item => item.Priority)
+                .FirstOrDefault(item => ValidMixedLibraryMaintenance(item.Fields));
+        }
+        catch (FormatException error)
+        {
+            return Error(error.Message);
+        }
+        if (selected.Row is null)
             return null;
-        string[] fields = commands[0].Split('|', StringSplitOptions.TrimEntries);
+        if (selected.Fields[0] == "PCB_LIB_SET_DESCRIPTION")
+            return SetPcbLibraryDescriptions(commands.Select(SplitLibraryMaintenance)
+                .Where(fields => fields[0] == "PCB_LIB_SET_DESCRIPTION" && ValidMixedLibraryMaintenance(fields)).ToArray());
+        return RunPcbLibraryMaintenance(parameters, selected.Row, markNativeStarted);
+    }
+
+    private static string[] SplitLibraryMaintenance(string row)
+    {
+        string command = LibraryKey(row.Split('|', 2)[0]);
+        int count = command switch
+        {
+            "PCB_LIB_SET_DESCRIPTION" => 3,
+            "FOOTPRINT_PRIMITIVE_DUMP" or "PCB_LIB_DESCRIPTION_DUMP" or "PCB_LIB_OPEN" or "PCB_LIB_STATS_DUMP" or
+                "3D_BODY_FIX_ORIGIN_OFFSET" or "3D_BODY_PARAMS_DUMP" or "3D_BODY_EDITOR_DELETE" or
+                "3D_BODY_BATCH_SET_PLACEMENT" or "3D_BODY_BATCH_SET_IDENTIFIER" => 2,
+            _ => int.MaxValue
+        };
+        string[] fields = row.Split('|', count, StringSplitOptions.TrimEntries);
+        fields[0] = command;
+        return fields;
+    }
+
+    private static int LibraryMaintenancePriority(string row, string command) => command switch
+    {
+        "3D_BODY_DUMP" => 1,
+        "PCB_UNDO" => 2,
+        "PCB_CANCEL" => 3,
+        "PCB_POSTPROCESS" => 4,
+        "SAVE_DOCUMENT_CONFIRMED" or "SAVE_DOCUMENT" when
+            LibraryKey(row) is "SAVE_DOCUMENT_CONFIRMED" or "SAVE_DOCUMENT|CONFIRMED" => 5,
+        "3D_BODY_TRACK_COUNT" => 6,
+        "3D_BODY_TRACK_SELECT" => 7,
+        "3D_BODY_SELECTED_DUMP" => 8,
+        "3D_BODY_TEXT_DUMP" => 9,
+        "FOOTPRINT_PRIMITIVE_DUMP" => 10,
+        "PCB_LIB_DESCRIPTION_DUMP" => 11,
+        "PCB_LIB_OPEN" => 12,
+        "SCH_LIB_SET_FOOTPRINT_LIBRARY" => 13,
+        "PCB_LIB_STATS_DUMP" => 14,
+        "PCB_LIB_SET_DESCRIPTION" => 15,
+        "PCB_LIB_BATCH_CREATE" => 16,
+        "PCB_LIB_CLEAN_PADS_OVERLAY" => 17,
+        "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM" or "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_PREPARE" or
+            "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_CONVERT" or "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_CLEANUP" or
+            "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_REBUILD_SOURCE" => 18,
+        "3D_BODY_EDITOR_DELETE" => 19,
+        "3D_BODY_BATCH_IMPORT" => 20,
+        "3D_BODY_BATCH_SET_PLACEMENT" => 21,
+        "3D_BODY_BATCH_SET_IDENTIFIER" => 22,
+        "3D_BODY_IMPORT" => 23,
+        "3D_BODY_SET_HEIGHTS" => 24,
+        "3D_BODY_SET_IDENTIFIER" => 25,
+        "3D_BODY_SET_PLACEMENT" => 26,
+        "3D_BODY_FIX_ORIGIN_OFFSET" => 27,
+        "3D_BODY_PARAMS_DUMP" => 28,
+        "3D_BODY_SET_COLOR" => 29,
+        "3D_BODY_TEXT" => 30,
+        "3D_BODY_EDITOR_CLEAN" => 31,
+        "3D_BODY_STEP_SILHOUETTE" or "3D_BODY_SILHOUETTE" or "3D_BODY_SILHOUETTE_APPEND" => 32,
+        "3D_BODY_PROJECTION" => 33,
+        _ => 0
+    };
+
+    private static bool ValidMixedLibraryMaintenance(string[] fields) => fields[0] switch
+    {
+        "3D_BODY_DUMP" or "PCB_UNDO" or "PCB_CANCEL" or "PCB_POSTPROCESS" or
+            "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM" or "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_PREPARE" or
+            "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_CONVERT" or "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_CLEANUP" or
+            "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_REBUILD_SOURCE" => fields.Length == 1,
+        "SAVE_DOCUMENT" or "SAVE_DOCUMENT_CONFIRMED" or "PCB_LIB_DESCRIPTION_DUMP" or "PCB_LIB_STATS_DUMP" or
+            "PCB_LIB_BATCH_CREATE" or "PCB_LIB_CLEAN_PADS_OVERLAY" => true,
+        "FOOTPRINT_PRIMITIVE_DUMP" or "PCB_LIB_OPEN" or "SCH_LIB_SET_FOOTPRINT_LIBRARY" or "3D_BODY_EDITOR_DELETE" or
+            "3D_BODY_BATCH_IMPORT" or "3D_BODY_BATCH_SET_PLACEMENT" or "3D_BODY_BATCH_SET_IDENTIFIER" or
+            "3D_BODY_PARAMS_DUMP" or "3D_BODY_FIX_ORIGIN_OFFSET" => fields.Length >= 2 && fields[1].Length != 0,
+        "3D_BODY_SET_IDENTIFIER" or "PCB_LIB_SET_DESCRIPTION" => fields.Length >= 3 && fields[1].Length != 0 && fields[2].Length != 0,
+        "3D_BODY_SET_HEIGHTS" => fields.Length >= 4 && fields[1].Length != 0,
+        "3D_BODY_IMPORT" => fields.Length >= 11 && fields[1].Length != 0 && fields[2].Length != 0,
+        "3D_BODY_SET_PLACEMENT" => fields.Length >= 10 && fields[1].Length != 0,
+        "3D_BODY_SET_COLOR" => fields.Length >= 4 && fields.Skip(1).Take(3).All(value =>
+            byte.TryParse(value, CultureInfo.InvariantCulture, out _)),
+        "3D_BODY_TEXT" => fields.Length is 2 or 3 && LibraryMechanicalLayer(fields[1], out _),
+        "3D_BODY_TEXT_DUMP" => fields.Length == 3 && fields[2].Length != 0 && LibraryMechanicalLayer(fields[1], out _),
+        _ => fields.Length == 3 && LibraryMechanicalLayer(fields[1], out _) && SilkNumber(fields[2]) > 0
+    };
+
+    private object? RunPcbLibraryMaintenance(JsonElement parameters, string row, Action markNativeStarted)
+    {
+        string[] fields = SplitLibraryMaintenance(row);
         string command = LibraryKey(fields[0]);
         if (fields.Length == 1 && command == "3D_BODY_DUMP")
             throw new CommandUnavailable("The installed SDK cannot read the legacy scalar STEP snap anchor.");
-        if (fields.Length == 1 && command is "PCB_UNDO" or "PCB_CANCEL")
+        if (LibraryKey(row) is "SAVE_DOCUMENT_CONFIRMED" or "SAVE_DOCUMENT|CONFIRMED")
+            return SaveLibraryEditorDocument(markNativeStarted);
+        if (fields.Length == 1 && command is "PCB_UNDO" or "PCB_CANCEL" or "PCB_POSTPROCESS")
             return RunLibraryEditorProcess(command, markNativeStarted);
-        if (command == "SCH_LIB_SET_FOOTPRINT_LIBRARY" && fields.Length is 2 or 3 && fields[1].Length != 0)
+        if (command == "SCH_LIB_SET_FOOTPRINT_LIBRARY" && fields.Length >= 2 && fields[1].Length != 0)
             return SetSchematicModelLibrary(fields[1], fields.ElementAtOrDefault(2) ?? "", markNativeStarted);
+        string argument = fields.ElementAtOrDefault(1) ?? "";
+        if (command == "FOOTPRINT_PRIMITIVE_DUMP" && argument.Length != 0)
+            return ReadCompactPcbLibraryFootprint(argument);
+        if (command == "PCB_LIB_DESCRIPTION_DUMP")
+            return ReadPcbLibraryDescriptions(argument.Length == 0 ? "*" : argument);
+        if (command == "PCB_LIB_OPEN" && argument.Length != 0)
+            return OpenPcbLibrary(argument);
+        if (command == "PCB_LIB_SET_DESCRIPTION" && ValidMixedLibraryMaintenance(fields))
+            return SetPcbLibraryDescriptions([fields]);
 
         bool recognized = command switch
         {
             "PCB_LIB_STATS_DUMP" => fields.Length <= 2,
-            "PCB_LIB_BATCH_CREATE" => fields.Length <= 3,
+            "PCB_LIB_BATCH_CREATE" => true,
             "3D_BODY_PARAMS_DUMP" or "3D_BODY_FIX_ORIGIN_OFFSET" => fields.Length == 2 && fields[1].Length != 0,
-            "3D_BODY_SET_COLOR" => fields.Length == 4,
+            "3D_BODY_SET_COLOR" => fields.Length >= 4,
             "3D_BODY_PROJECTION" or "3D_BODY_TRACK_COUNT" or "3D_BODY_TRACK_SELECT" or "3D_BODY_SELECTED_DUMP" or
                 "3D_BODY_EDITOR_CLEAN" => fields.Length == 3,
+            "3D_BODY_STEP_SILHOUETTE" or "3D_BODY_SILHOUETTE" or "3D_BODY_SILHOUETTE_APPEND" or
+                "3D_BODY_TEXT" or "3D_BODY_TEXT_DUMP" => true,
             "3D_BODY_EDITOR_DELETE" => fields.Length == 2 && fields[1].Length != 0,
-            "PCB_LIB_CLEAN_PADS_OVERLAY" => fields.Length == 4 && fields[3].Length != 0,
-            "3D_BODY_SET_HEIGHTS" => fields.Length == 4 && fields[1].Length != 0,
-            "3D_BODY_SET_IDENTIFIER" => fields.Length == 3 && fields[1].Length != 0 && fields[2].Length != 0,
+            "PCB_LIB_CLEAN_PADS_OVERLAY" => true,
+            "3D_BODY_SET_HEIGHTS" => fields.Length >= 4 && fields[1].Length != 0,
+            "3D_BODY_SET_IDENTIFIER" => fields.Length >= 3 && fields[1].Length != 0 && fields[2].Length != 0,
             "3D_BODY_BATCH_SET_IDENTIFIER" or "3D_BODY_BATCH_SET_PLACEMENT" => fields.Length == 2 && fields[1].Length != 0,
-            "3D_BODY_SET_PLACEMENT" => fields.Length == 10 && fields[1].Length != 0,
-            "3D_BODY_IMPORT" => fields.Length == 11 && fields[1].Length != 0 && fields[2].Length != 0,
-            "3D_BODY_BATCH_IMPORT" => fields.Length is 2 or 3 && fields[1].Length != 0,
+            "3D_BODY_SET_PLACEMENT" => fields.Length >= 10 && fields[1].Length != 0,
+            "3D_BODY_IMPORT" => fields.Length >= 11 && fields[1].Length != 0 && fields[2].Length != 0,
+            "3D_BODY_BATCH_IMPORT" => fields.Length >= 2 && fields[1].Length != 0,
             "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM" or "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_PREPARE" or
                 "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_CONVERT" or "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_CLEANUP" or
                 "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_REBUILD_SOURCE" => fields.Length == 1,
@@ -82,8 +197,14 @@ internal sealed partial class EditorCommands
             "3D_BODY_SET_COLOR" => SetLibraryBodyColor(target, parameters, fields, markNativeStarted),
             "3D_BODY_PROJECTION" or "3D_BODY_TRACK_COUNT" or "3D_BODY_TRACK_SELECT" or "3D_BODY_SELECTED_DUMP" or "3D_BODY_EDITOR_CLEAN" =>
                 ProcessLibraryProjectionPrimitives(target, parameters, command, fields, markNativeStarted),
-            "3D_BODY_EDITOR_DELETE" or "PCB_LIB_CLEAN_PADS_OVERLAY" => DeleteLibraryMaintenanceObjects(target, parameters,
-                command, fields, markNativeStarted),
+            "3D_BODY_STEP_SILHOUETTE" or "3D_BODY_SILHOUETTE" or "3D_BODY_SILHOUETTE_APPEND" =>
+                ProjectLibraryStepSilhouette(target, parameters, command, fields, markNativeStarted),
+            "3D_BODY_TEXT" or "3D_BODY_TEXT_DUMP" =>
+                ProcessLibraryProjectionText(target, parameters, command, fields, markNativeStarted),
+            "3D_BODY_EDITOR_DELETE" => DeleteLibraryMaintenanceObjects(target, parameters, command, fields, markNativeStarted),
+            "PCB_LIB_CLEAN_PADS_OVERLAY" => DeleteLibraryMaintenanceObjects(target, parameters, command,
+                [command, fields.ElementAtOrDefault(1) ?? "", fields.ElementAtOrDefault(2) ?? "MP",
+                 fields.ElementAtOrDefault(3) is { Length: > 0 } overlay ? overlay : "Top Overlay"], markNativeStarted),
             "3D_BODY_SET_HEIGHTS" => SetLibraryBodyHeights(target, fields[1], SilkNumber(fields[2]), SilkNumber(fields[3]), markNativeStarted),
             "3D_BODY_SET_IDENTIFIER" => SetLibraryBodyIdentifier(target, fields[1], fields[2], markNativeStarted),
             "3D_BODY_BATCH_SET_IDENTIFIER" => SetLibraryBodyBatch(target, fields[1], identifiers: true, markNativeStarted),
@@ -100,30 +221,61 @@ internal sealed partial class EditorCommands
     private static HashSet<string> LibraryMaintenanceExclusions(JsonElement parameters) =>
         LibraryStringArray(parameters, "exclude_footprint_names").Select(LibraryKey).ToHashSet(StringComparer.Ordinal);
 
+    private object SaveLibraryEditorDocument(Action markNativeStarted)
+    {
+        var view = client.GetCurrentView();
+        var document = view?.GetOwnerDocument();
+        string? kind = document?.GetKind();
+        IPCB_Board? board = kind?.ToUpperInvariant() switch
+        {
+            "PCBLIB" => CurrentPcbLibrary()?.Board,
+            "PCB" => RequireActivePcb(""),
+            _ => null
+        };
+        string? path = document?.GetFileName();
+        if (view is null || document is null || board is null || path is null || !Path.IsPathFullyQualified(path) ||
+            !File.Exists(path) || !ProjectPathsMatch(board.GetState_FileName(), path) ||
+            !ProjectPathsMatch(client.GetCurrentView()?.GetOwnerDocument()?.GetFileName(), path))
+            return Error("Focus the exact existing PCB library or board before using the PCB save recovery command.");
+
+        const string process = "WorkspaceManager:SaveObject";
+        markNativeStarted();
+        DXP.Utils.MessageRouterSendCommandToModule(process, "ObjectKind=Document|SaveMode=Standard", view);
+        if (!ProjectPathsMatch(document.GetFileName(), path) || document.GetModified())
+            return Error($"Altium did not confirm saving {path}", uncertain: true);
+        return Success(new { success = true, process, board_file_name = board.GetState_FileName() });
+    }
+
     private object RunLibraryEditorProcess(string command, Action markNativeStarted)
     {
         var view = client.GetCurrentView();
         string? kind = view?.GetOwnerDocument()?.GetKind();
+        IPCB_ServerInterface? pcbServer;
         if (string.Equals(kind, "PCBLIB", StringComparison.OrdinalIgnoreCase))
         {
-            var target = CurrentPcbLibrary();
-            if (target is null)
+            pcbServer = CurrentPcbLibrary()?.Server;
+            if (pcbServer is null)
                 return Error(NoActivePcbLibrary);
         }
         else if (string.Equals(kind, "PCB", StringComparison.OrdinalIgnoreCase))
+        {
             RequireActivePcb("");
+            pcbServer = PCB.GlobalVars.PCBServer;
+        }
         else
             return Error("No PCB document or PCB library is currently active.");
 
         string process = command == "PCB_UNDO" ? "PCB:Undo" : "PCB:Cancel";
         markNativeStarted();
+        if (command == "PCB_POSTPROCESS")
+            pcbServer!.PostProcess();
         DXP.Utils.RunCommand(process, "", view);
-        if (command == "PCB_CANCEL")
+        if (command != "PCB_UNDO")
         {
             DXP.Utils.RunCommand("PCB:DeSelect", "Scope=All", view);
             DXP.Utils.RunCommand("PCB:Zoom", "Action=Redraw", view);
         }
-        return Success(new { success = true, process });
+        return Success(new { success = true, process = command == "PCB_POSTPROCESS" ? "PCBServer.PostProcess" : process });
     }
 
     private static IPCB_LibComponent? FindMaintenanceFootprint(ActivePcbLibrary target, string name) =>
@@ -197,8 +349,11 @@ internal sealed partial class EditorCommands
             throw new InvalidOperationException("The active PcbLib changed before the maintenance operation.");
         var footprint = FindMaintenanceFootprint(live, name)
             ?? throw new InvalidOperationException($"The requested PcbLib footprint disappeared: {name}");
-        target.Library.SetState_CurrentComponent(footprint);
         var current = target.Library.GetState_CurrentComponent();
+        if (current is not null && string.Equals(current.GetState_Pattern(), footprint.GetState_Pattern(), StringComparison.Ordinal))
+            return current;
+        target.Library.SetState_CurrentComponent(footprint);
+        current = target.Library.GetState_CurrentComponent();
         if (current is null || !string.Equals(current.GetState_Pattern(), footprint.GetState_Pattern(), StringComparison.Ordinal))
             throw new InvalidOperationException($"Altium did not activate the exact PcbLib footprint: {name}");
         return current;
@@ -1118,6 +1273,18 @@ internal sealed partial class EditorCommands
         var imported = new List<string>();
         var skipped = new List<string>();
         var view = client.GetCurrentView();
+
+        bool SkipOccupied(IPCB_LibComponent footprint, string name, int line)
+        {
+            if (!MaintenanceBodies(footprint).Any())
+                return false;
+            if (skipExisting)
+                skipped.Add(name);
+            else
+                errors.Add($"Line {line}: footprint already has a 3D body: {name}");
+            return true;
+        }
+
         try
         {
             markNativeStarted();
@@ -1127,7 +1294,8 @@ internal sealed partial class EditorCommands
                 foreach (var (line, fields) in records)
                 {
                     string name = fields[1], stepPath = fields[2];
-                    if (FindMaintenanceFootprint(target, name) is null)
+                    var candidate = FindMaintenanceFootprint(target, name);
+                    if (candidate is null)
                     {
                         missing++;
                         errors.Add($"Line {line}: footprint not found: {name}");
@@ -1138,15 +1306,15 @@ internal sealed partial class EditorCommands
                         errors.Add($"Line {line}: STEP file not found: {stepPath}");
                         continue;
                     }
-                    var footprint = ActivateMaintenanceFootprint(target, name);
-                    if (MaintenanceBodies(footprint).Any())
-                    {
-                        if (skipExisting)
-                            skipped.Add(name);
-                        else
-                            errors.Add($"Line {line}: footprint already has a 3D body: {name}");
+                    // A skipped record must leave the previous footprint and its Undo history active.
+                    var current = target.Library.GetState_CurrentComponent();
+                    bool alreadyActive = current is not null &&
+                        string.Equals(current.GetState_Pattern(), candidate.GetState_Pattern(), StringComparison.Ordinal);
+                    if (SkipOccupied(alreadyActive ? current! : candidate, name, line))
                         continue;
-                    }
+                    var footprint = ActivateMaintenanceFootprint(target, name);
+                    if (!alreadyActive && SkipOccupied(footprint, name, line))
+                        continue;
                     string? error = AddLibraryMaintenanceBody(target, footprint, stepPath, ParseLibraryBodyPlacement(fields, 3));
                     if (error is null)
                         imported.Add(name);
@@ -1361,10 +1529,16 @@ internal sealed partial class EditorCommands
         if (items.Length == 0)
             return;
         DXP.Utils.RunCommand("PCB:DeSelect", "Scope=All", view);
-        foreach (var item in items)
-            item.SetState_Selected(true);
-        DXP.Utils.RunCommand("PCB:DeleteObjects", "Object=SELECTED", view);
-        DXP.Utils.RunCommand("PCB:DeSelect", "Scope=All", view);
+        try
+        {
+            foreach (var item in items)
+                item.SetState_Selected(true);
+            DXP.Utils.RunCommand("PCB:DeleteObjects", "Object=SELECTED", view);
+        }
+        finally
+        {
+            DXP.Utils.RunCommand("PCB:DeSelect", "Scope=All", view);
+        }
     }
 
     private static bool SameLibraryJoinPad(IPCB_Pad a, IPCB_Pad b) =>

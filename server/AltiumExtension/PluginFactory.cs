@@ -76,11 +76,17 @@ public class PluginServerModule : ServerModule
             return;
 
         var dispatcher = new Control();
+        IEditorDispatch? commands = null;
         // Its handle binds BeginInvoke to Altium's main editor thread.
         try
         {
             _ = dispatcher.Handle;
-            var newPipe = new BridgePipe(dispatcher, new EditorCommands(client));
+#if ALTIUM_MCP_HOT_RELOAD
+            commands = new HotEditorDispatch(client);
+#else
+            commands = new DirectEditorDispatch(new EditorCommands(client));
+#endif
+            var newPipe = new BridgePipe(dispatcher, commands);
             newPipe.Start();
             pipe = newPipe;
             SdkStartupLog.Write("Managed pipe bound");
@@ -88,6 +94,7 @@ public class PluginServerModule : ServerModule
         catch (Exception error)
         {
             SdkStartupLog.Write("Managed pipe startup failed: " + error);
+            (commands as IDisposable)?.Dispose();
             dispatcher.Dispose();
             throw;
         }

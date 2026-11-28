@@ -517,31 +517,6 @@ internal sealed partial class EditorCommands
     private object MovePcbLibraryMechanicalLayers(JsonElement parameters)
     {
         string[] rows = LibraryStringArray(parameters, "layer_moves");
-        // Maintenance records share this internal command. A mixed request must be
-        // dispatched by its complete resident parser before touching any footprint.
-        if (rows.Length == 1)
-        {
-            string[] fields = rows[0].Split('|', 2, StringSplitOptions.TrimEntries);
-            string argument = fields.ElementAtOrDefault(1) ?? "";
-            switch (LibraryKey(fields[0]))
-            {
-                case "FOOTPRINT_PRIMITIVE_DUMP" when argument.Length != 0:
-                    return ReadCompactPcbLibraryFootprint(argument);
-                case "PCB_LIB_DESCRIPTION_DUMP":
-                    return ReadPcbLibraryDescriptions(argument.Length == 0 ? "*" : argument);
-                case "PCB_LIB_OPEN" when argument.Length != 0:
-                    return OpenPcbLibrary(argument);
-                case "PCB_POSTPROCESS" when fields.Length == 1:
-                    return FinishPcbLibraryEdits();
-            }
-        }
-        var descriptions = rows.Select(row => row.Split('|', 3, StringSplitOptions.TrimEntries)).ToArray();
-        if (descriptions.Length != 0 && descriptions.All(fields => fields.Length == 3 &&
-                LibraryKey(fields[0]) == "PCB_LIB_SET_DESCRIPTION" && fields[1].Length != 0 && fields[2].Length != 0))
-            return SetPcbLibraryDescriptions(descriptions);
-        if (rows.Any(row => row.TrimStart().FirstOrDefault() is >= 'A' and <= 'Z' or >= 'a' and <= 'z'))
-            throw new CommandUnavailable("The managed library bridge does not handle the supplied maintenance records.");
-
         var excludes = LibraryStringArray(parameters, "exclude_footprint_names").Select(LibraryKey).ToHashSet(StringComparer.Ordinal);
         var target = CurrentPcbLibrary();
         if (target is null)
@@ -673,17 +648,6 @@ internal sealed partial class EditorCommands
             success = true, requested_path = requestedPath, library_path = actual,
             was_already_open = open is not null, footprint_count = count
         });
-    }
-
-    private object FinishPcbLibraryEdits()
-    {
-        var target = CurrentPcbLibrary() ?? throw new CommandUnavailable("The maintenance command has no active PCB library.");
-        var view = client.GetCurrentView();
-        target.Server.PostProcess();
-        DXP.Utils.RunCommand("PCB:Cancel", "", view);
-        DXP.Utils.RunCommand("PCB:DeSelect", "Scope=All", view);
-        DXP.Utils.RunCommand("PCB:Zoom", "Action=Redraw", view);
-        return Success(new { success = true, process = "PCBServer.PostProcess" });
     }
 
     private object ReadPcbLibraryDescriptions(string name)

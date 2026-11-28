@@ -1092,6 +1092,47 @@ identifies native calls served by the managed adapter by process and build.
 Use the same installer with `-Action Uninstall` while Altium is closed to remove
 the local registration and installed extension files.
 
+#### Develop with Altium hot reload
+
+Use PowerShell 7 and the .NET SDK for the installation you are testing. The
+development build uses Altium's `Altium.Designer.HotReload` 1.0.1 source package.
+Altium Agile `26.11.1.28` hosts .NET and Windows Desktop `8.0.15` and uses the
+`net8.0-windows` build. The installer reads the target framework from the
+selected installation. [Altium SDK development loop](https://docs.developer.altium.com/ad-sdk-docs/guides/development-loop/) · [Altium hot-reload package](https://www.nuget.org/packages/Altium.Designer.HotReload/1.0.1)
+
+Build the development bootstrap and implementation, then close Altium for the
+one-time installation. Start Altium and activate **Altium MCP → Start local bridge**.
+
+```powershell
+$altium = 'C:\Program Files\Altium\AD26\X2.EXE'
+.\tools\install_altium_mcp_sdk.ps1 -AltiumExe $altium -Action Build -HotReload
+.\tools\install_altium_mcp_sdk.ps1 -AltiumExe $altium -Action Install -HotReload -SkipBuild
+```
+
+Edit the C# editor commands and publish the rebuilt implementation while Altium
+is open. A `-BuildLabel` is optional and changes the implementation build identity
+for verification even when the source is identical.
+
+```powershell
+.\tools\install_altium_mcp_sdk.ps1 -AltiumExe $altium -Action Reload -HotReload
+```
+
+The installer stages an implementation DLL under `generated/altium-mcp-sdk/`
+and publishes it to the watched path after a successful build. Altium's watcher
+loads it on the editor thread and defers the swap while a managed command is
+running. Check `%LOCALAPPDATA%\Altium.Designer.HotReload\AltiumMcpSdk.log` for the
+generation and load hash. The managed pipe's `hello` reply reports the loaded
+`implementation_build` and `implementation_generation`. A correlated `status`
+reply reports the generation and build that accepted that request in the editor.
+`build` continues to identify the installed bootstrap. The installed bootstrap
+holds the pipe, editor state and in-memory receipts across generations. Editor
+commands enter through the normal MCP tools and share the existing owner lock.
+
+Changes to the bootstrap, transport, `.ins`, or `.rcs` require a new installation
+and an Altium restart. Reinstall if the checkout moves because the bootstrap
+records the absolute implementation path. To restore the normal Release
+extension, close Altium and rerun `-Action Install` with the Release options above.
+
 ## References
 - Get scripts' project path from Jeff Collins and William Kitchen's stripped down version
 - BlenderMCP: I got inspired by hearing about MCP being used in Blender and used it as a reference. https://github.com/ahujasid/blender-mcp

@@ -1,6 +1,5 @@
 using System.IO;
 using System.Text.Json;
-using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using DXP;
 using PCB;
@@ -9,7 +8,7 @@ using SCH;
 namespace AltiumMcpSdk;
 
 // Dispatches only on the Altium editor thread. Results contain no native objects.
-internal sealed partial class EditorCommands(IClient client)
+internal sealed partial class EditorCommands(IClient client, Dictionary<string, SavedQuerySelection>? querySelections = null)
 {
     internal IReadOnlyList<string> Supported { get; } =
         ["list_open_documents", "get_board_summary", "get_schematic_data", "get_schematic_pins",
@@ -482,12 +481,3 @@ internal sealed partial class EditorCommands(IClient client)
     internal static EditorReply Error(string message, bool uncertain = false) =>
         new(false, Error: message, ExecutionState: uncertain ? "unknown" : null);
 }
-
-internal sealed record EditorReply(bool Success,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] object? Result = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? Error = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ExecutionState = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ManagedBoardPath = null,
-    [property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)] string? ManagedProjectPath = null);
-
-internal sealed class CommandUnavailable(string message) : Exception(message);

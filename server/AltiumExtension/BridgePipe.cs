@@ -6,11 +6,11 @@ using System.Windows.Forms;
 
 namespace AltiumMcpSdk;
 
-internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
+internal sealed class BridgePipe(Control dispatcher, IEditorDispatch commands)
 {
     private const int ProtocolVersion = 1;
     private const int RequestLimit = 1024 * 1024;
-    private const int ResponseLimit = 64 * 1024 * 1024;
+    internal const int ResponseLimit = 64 * 1024 * 1024;
     private const int MaximumConnections = 16;
     private const int MaximumReceipts = 32;
     private static readonly JsonSerializerOptions WireJson = new()
@@ -30,10 +30,13 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
         string? InstanceId);
     private sealed record Reply(int Protocol, string? RequestId, string State, object Result);
     private sealed record Invocation(Reply Reply, long UiStart, long UiEnd);
-    private sealed record Completed(Reply Reply, byte[] Frame, object? TimingsMs, bool NativeStarted);
+    private sealed record Completed(Reply Reply, byte[] Frame, object? TimingsMs, bool NativeStarted,
+        EditorCatalog? Catalog = null);
     private sealed record Pending(Guid Id, long Accepted, TaskCompletionSource<byte[]> Completion)
     {
         internal bool NativeStarted { get; set; }
+        internal EditorCatalog? Catalog { get; set; }
+        internal bool Mutating { get; set; }
     }
     private static readonly Lazy<string?> HostVersion = new(() => Environment.ProcessPath is { } path
         ? FileVersionInfo.GetVersionInfo(path).ProductVersion : null);
@@ -139,25 +142,27 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
             return Encode(Refused(request?.RequestId, "Invalid bridge request"));
 
         if (request.Command == "hello")
+        {
+            var catalog = commands.Catalog;
             return Encode(Terminal(request.RequestId, new
             {
                 success = true,
                 pid = Environment.ProcessId,
                 instance_id = instanceId,
                 build = typeof(BridgePipe).Module.ModuleVersionId.ToString("N"),
+                implementation_build = catalog.Build,
+                implementation_generation = catalog.Generation,
                 version = HostVersion.Value,
-                commands = commands.Supported,
-                mutating_commands = commands.Mutations,
-                watched_commands = commands.Watched
+                commands = catalog.Supported,
+                mutating_commands = catalog.Mutations,
+                watched_commands = catalog.Watched
             }));
+        }
 
         if (request.InstanceId is not null && request.InstanceId != instanceId)
             return Encode(Refused(request.RequestId, "This request targets a different Altium extension instance"));
         if (request.Command == "status")
             return Encode(Status(request));
-        if (!commands.Supported.Contains(request.Command, StringComparer.Ordinal))
-            return Encode(Refused(request.RequestId, "This command is unavailable in the managed bridge"));
-
         Task<byte[]> result;
         lock (receiptLock)
         {
@@ -178,6 +183,16 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
             }
             else
             {
+                var catalog = commands.Catalog;
+                if (!catalog.Supported.Contains(request.Command, StringComparer.Ordinal))
+                {
+                    // A caller can still have the previous generation's catalog cached.
+                    // Preserve the pre-start refusal so a lost reply can be reconciled by ID.
+                    var refusal = Refused(request.RequestId, "This command is unavailable in the managed bridge");
+                    byte[] frame = Encode(refusal);
+                    StoreCompleted(id, new Completed(refusal, frame, null, false, catalog));
+                    return frame;
+                }
                 pending = new Pending(id, Stopwatch.GetTimestamp(), new(TaskCreationOptions.RunContinuationsAsynchronously));
                 result = pending.Completion.Task;
                 _ = Complete(pending, request);
@@ -194,14 +209,18 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
         lock (receiptLock)
         {
             terminalReplies.TryGetValue(id, out var completed);
+            var current = pending?.Id == id ? pending : null;
+            var catalog = completed?.Catalog ?? current?.Catalog;
             return Terminal(request.RequestId, new
             {
                 success = true,
                 pid = Environment.ProcessId,
                 instance_id = instanceId,
                 status = completed is { Reply.Result: EditorReply { ExecutionState: "unknown" } } ? "unknown"
-                    : completed is not null ? "terminal" : pending?.Id == id ? "pending" : "unknown",
-                native_started = completed?.NativeStarted ?? (pending?.Id == id && pending.NativeStarted),
+                    : completed is not null ? "terminal" : current is not null ? "pending" : "unknown",
+                native_started = completed?.NativeStarted ?? (current?.NativeStarted == true),
+                implementation_build = catalog?.Build,
+                implementation_generation = catalog?.Generation,
                 result = completed?.Reply.Result,
                 timings_ms = completed?.TimingsMs
             });
@@ -237,8 +256,8 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
         catch (Exception error) when (error is IOException or JsonException or NotSupportedException or ArgumentException)
         {
             // The editor may already have completed, so this is a terminal error.
-            reply = Terminal(request.RequestId, EditorCommands.Error("Managed bridge could not encode the Altium response",
-                uncertain: IsMutation(request)));
+            reply = Terminal(request.RequestId, new EditorReply(false, Error: "Managed bridge could not encode the Altium response",
+                ExecutionState: owned.Mutating ? "unknown" : null));
             frame = Encode(reply);
         }
         long encodeEnd = Stopwatch.GetTimestamp();
@@ -250,7 +269,7 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
                 accepted_to_ui = Stopwatch.GetElapsedTime(owned.Accepted, invocation.UiStart).TotalMilliseconds,
                 native_ui = Stopwatch.GetElapsedTime(invocation.UiStart, invocation.UiEnd).TotalMilliseconds,
                 encode = Stopwatch.GetElapsedTime(encodeStart, encodeEnd).TotalMilliseconds
-            }, owned.NativeStarted));
+            }, owned.NativeStarted, owned.Catalog));
             pending = null;
         }
         owned.Completion.SetResult(frame);
@@ -275,36 +294,33 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
     {
         try
         {
-            return Terminal(request.RequestId,
-                commands.RememberTargets(commands.Execute(request.Command!, request.Params, request.RequestId!, () =>
+            var execution = commands.Invoke(request.Command!, request.Params, request.RequestId!, (catalog, mutation) =>
+            {
+                lock (receiptLock)
                 {
-                    lock (receiptLock)
-                        owned.NativeStarted = true;
-                })));
-        }
-        catch (CommandUnavailable error) when (!owned.NativeStarted)
-        {
-            return Refused(request.RequestId, error.Message);
+                    owned.Catalog = catalog;
+                    owned.Mutating = mutation;
+                }
+            }, () =>
+            {
+                lock (receiptLock)
+                    owned.NativeStarted = true;
+            });
+            return execution.Declined
+                ? new(ProtocolVersion, request.RequestId, "not_started", execution.Result)
+                : Terminal(request.RequestId, execution.Result);
         }
         catch (Exception error)
         {
             Trace.TraceError("Altium managed command {0}: {1}", request.Command, error);
             CSharpPlugin.SdkStartupLog.Write($"Managed command {request.Command} ({request.RequestId}) failed: {error}");
-            return Terminal(request.RequestId, commands.RememberTargets(EditorCommands.Error(error.Message,
-                uncertain: IsMutation(request))));
+            return Terminal(request.RequestId, new EditorReply(false, Error: error.Message,
+                ExecutionState: owned.Mutating || owned.NativeStarted ? "unknown" : null));
         }
     }
 
-    private bool IsMutation(Request request)
-    {
-        if (request.Command == "geometry" && request.Params.TryGetProperty("geometry", out var operation) &&
-            operation.ValueKind == JsonValueKind.String)
-            return operation.GetString() is "route" or "drag";
-        return commands.Mutations.Contains(request.Command, StringComparer.Ordinal);
-    }
-
     private static Reply Terminal(string? id, object result) => new(ProtocolVersion, id, "terminal", result);
-    private static Reply Refused(string? id, string message) => new(ProtocolVersion, id, "not_started", EditorCommands.Error(message));
+    private static Reply Refused(string? id, string message) => new(ProtocolVersion, id, "not_started", new EditorReply(false, Error: message));
 
     private static byte[] Encode(Reply reply, int limit = ResponseLimit)
     {
@@ -314,7 +330,7 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
         return destination.ToArray();
     }
 
-    private sealed class BoundedReplyStream(int limit) : MemoryStream
+    internal sealed class BoundedReplyStream(int limit) : MemoryStream
     {
         public override void Write(ReadOnlySpan<byte> bytes)
         {

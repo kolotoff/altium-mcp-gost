@@ -1485,18 +1485,16 @@ internal sealed partial class EditorCommands
             var container = savedContainers.FirstOrDefault(item => item.Name == name);
             if (container is null)
             {
-                plans.Add(new(name, "", ""));
+                plans.Add(new(name, "", "", null));
                 continue;
             }
-            // Decline mixed requests before opening the editor or running any container.
-            if (container.Type == publish)
-                throw new CommandUnavailable("PDF publish requires the resident output job path");
             int index = container.Index;
             string relativePath = OutJobSetting(path, "PublishSettings", $"OutputBasePath{index}");
-            if (container.Type == generatedFiles &&
-                (name.IndexOfAny(['|', '\r', '\n']) >= 0 || relativePath.IndexOfAny(['|', '\r', '\n']) >= 0))
+            if (container.Type is generatedFiles or publish &&
+                (name.IndexOfAny(['|', '\r', '\n', '\0']) >= 0 || relativePath.IndexOfAny(['|', '\r', '\n', '\0']) >= 0))
                 throw new CommandUnavailable("The OutJob parameters require the resident command parameter list");
-            plans.Add(new(name, container.Type, relativePath));
+            var pdf = container.Type == publish ? PrepareOutJobPdf(path, index, relativePath) : null;
+            plans.Add(new(name, container.Type, relativePath, pdf));
         }
 
         markNativeStarted();
@@ -1518,7 +1516,9 @@ internal sealed partial class EditorCommands
             result["relative_path"] = plan.RelativePath;
             client.ShowDocument(editor);
             var view = client.GetCurrentView();
-            if (view is null || !ProjectPathsMatch(view.GetOwnerDocument()?.GetFileName(), path))
+            var shown = view?.GetOwnerDocument();
+            if (view is null || shown is null || !ProjectPathsMatch(shown.GetFileName(), path) ||
+                !SameProjectText(shown.GetKind(), "OUTPUTJOB"))
                 return Error($"Could not focus the requested OutJob: {path}", uncertain: true);
             string common = $"OutputMedium={plan.Name}|ObjectKind=OutputBatch";
             if (plan.Type == generatedFiles)
@@ -1528,6 +1528,12 @@ internal sealed partial class EditorCommands
                 result["success"] = true;
                 result["output_verified"] = false;
                 successful++;
+                continue;
+            }
+            if (plan.Pdf is not null)
+            {
+                if (PublishOutJobPdf(plan.Pdf, plan.RelativePath, common, view, result))
+                    successful++;
                 continue;
             }
             result["success"] = false;
@@ -1543,5 +1549,5 @@ internal sealed partial class EditorCommands
         });
     }
 
-    private sealed record OutJobPlan(string Name, string Type, string RelativePath);
+    private sealed record OutJobPlan(string Name, string Type, string RelativePath, OutJobPdfPlan? Pdf);
 }

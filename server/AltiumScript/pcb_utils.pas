@@ -3887,6 +3887,7 @@ var
     FootprintsSeen      : Integer;
     FootprintsProcessed : Integer;
     BodiesSeen          : Integer;
+    ActivateFootprint   : Boolean;
     LeftMM, BottomMM, RightMM, TopMM : Double;
     RawLeftMM, RawBottomMM, RawRightMM, RawTopMM : Double;
     ModelRotX, ModelRotY, ModelRotZ : Double;
@@ -3927,8 +3928,15 @@ begin
                 begin
                     FootprintsProcessed := FootprintsProcessed + 1;
 
-                    PcbLib.CurrentComponent := Footprint;
                     ActiveFootprint := PcbLib.CurrentComponent;
+                    ActivateFootprint := True;
+                    if ActiveFootprint <> Nil then
+                        ActivateFootprint := not SameText(ActiveFootprint.Name, FootprintName);
+                    if ActivateFootprint then
+                    begin
+                        PcbLib.CurrentComponent := Footprint;
+                        ActiveFootprint := PcbLib.CurrentComponent;
+                    end;
                     if Board <> Nil then
                         Board.ViewManager_FullUpdate;
 
@@ -12393,7 +12401,8 @@ end;
 
 function AddTentedPCBVia(Board: IPCB_Board; X, Y, ViaDiameter, ViaHole: TCoord; Net: IPCB_Net): Boolean;
 var
-    Via : IPCB_Primitive;
+    Via : IPCB_Via;
+    ViaCache : IDispatch;
 begin
     Result := False;
     if Board = Nil then
@@ -12411,15 +12420,19 @@ begin
     Via.HighLayer := eBottomLayer;
     if Net <> Nil then
         Via.Net := Net;
-    Via.SetState_SolderMaskExpansion(-(ViaDiameter div 2));
-    Via.IsTenting := True;
-    Via.IsTenting_Top := True;
-    Via.IsTenting_Bottom := True;
-    Via.Selected := True;
-
+    Board.AddPCBObject(Via);
     PCBServer.SendMessageToRobots(Via.I_ObjectAddress, c_Broadcast, PCBM_BeginModify, c_NoEventData);
     try
-        Board.AddPCBObject(Via);
+        ViaCache := Via.GetState_Cache;
+        ViaCache.SolderMaskExpansion := -(ViaDiameter div 2);
+        ViaCache.SolderMaskBottomExpansion := -(ViaDiameter div 2);
+        ViaCache.SolderMaskExpansionValid := eCacheManual;
+        ViaCache.UseSeparateExpansions := False;
+        Via.SetState_Cache(ViaCache);
+        Via.IsTenting := True;
+        Via.IsTenting_Top := True;
+        Via.IsTenting_Bottom := True;
+        Via.Selected := True;
     finally
         PCBServer.SendMessageToRobots(Via.I_ObjectAddress, c_Broadcast, PCBM_EndModify, c_NoEventData);
     end;

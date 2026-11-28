@@ -116,15 +116,20 @@ internal sealed partial class EditorCommands
                 via.SetState_HighLayer(new V7_Layer(TV6_Layer.eV6_BottomLayer));
                 if (net is not null)
                     via.SetState_Net(net);
-                ((IPCB_Primitive2)via).SetState_SolderMaskExpansion(-(diameter / 2));
-                via.SetState_IsTenting(true);
-                via.SetState_IsTenting_Top(true);
-                via.SetState_IsTenting_Bottom(true);
-                via.SetState_Selected(true);
+                board.AddPCBObject(via);
                 via.BeginModify();
                 try
                 {
-                    board.AddPCBObject(via);
+                    var cache = via.GetState_Cache();
+                    cache.SolderMaskExpansion = -(diameter / 2);
+                    cache.SolderMaskBottomExpansion = cache.SolderMaskExpansion;
+                    cache.SolderMaskExpansionValid = TCacheState.eCacheManual;
+                    cache.UseSeparateExpansions = false;
+                    via.SetState_Cache(cache);
+                    via.SetState_IsTenting(true);
+                    via.SetState_IsTenting_Top(true);
+                    via.SetState_IsTenting_Bottom(true);
+                    via.SetState_Selected(true);
                 }
                 finally
                 {

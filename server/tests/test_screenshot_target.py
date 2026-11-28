@@ -109,6 +109,8 @@ class PickTest(unittest.TestCase):
         self.assertEqual(st.pick_document_view(CHILDREN, "").text, "[24] PD_Mon.SchDoc")
         pcb = [win("TViewComponent", "PCB1.PcbDoc", (933, 103, 1858, 987), "TdxTabSheet")]
         self.assertIsNotNone(st.pick_document_view(pcb, "PCB1.PcbDoc"))
+        dirty = [win("TViewComponent", "[24] PCB1.PcbDoc *", (933, 103, 1858, 987), "TdxTabSheet")]
+        self.assertIs(st.pick_document_view(dirty, r"C:\x\PCB1.PcbDoc"), dirty[0])
 
     def test_is_blank(self):
         from PIL import Image

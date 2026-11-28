@@ -97,15 +97,19 @@ internal sealed partial class EditorCommands
     private static void ExportRoutingInventory(IPCB_Board board, string directory, string snapshotId,
         RoutingFloatValues floatValues)
     {
-        File.WriteAllText(Path.Combine(directory, "inventory-status.txt"), "exporting\r\n");
+        bool provisional = floatValues.Marker is not null;
+        File.WriteAllText(Path.Combine(directory, "inventory-status.txt"), provisional ? "formatting\r\n" : "exporting\r\n");
+        string output = provisional ? Directory.CreateDirectory(Path.Combine(directory, "native-inventory")).FullName : directory;
         var tables = new RoutingInventoryTables();
         var signature = CollectRoutingInventory(board, floatValues, null, tables);
-        signature.Sort(CompareRoutingRows);
+        if (!provisional)
+            signature.Sort(CompareRoutingRows);
         tables.Summary.Add(RoutingFormat($"snapshot_id\t{snapshotId}"));
-        tables.Write(directory);
-        File.WriteAllLines(Path.Combine(directory, "board-signature.txt"), signature);
-        floatValues.CopyTo(directory);
-        File.WriteAllText(Path.Combine(directory, "inventory-status.txt"), "complete\r\n");
+        tables.Write(output);
+        File.WriteAllLines(Path.Combine(output, "board-signature.txt"), signature);
+        floatValues.CopyTo(output);
+        if (!provisional)
+            File.WriteAllText(Path.Combine(directory, "inventory-status.txt"), "complete\r\n");
     }
 
     private static List<string> CollectRoutingInventory(IPCB_Board board, RoutingFloatValues floatValues,

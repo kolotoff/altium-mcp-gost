@@ -192,14 +192,14 @@ def _file_name(path_or_name: str) -> str:
 
 def pick_document_view(children: Sequence[Win], document: str) -> Optional[Win]:
     """The editing area showing `document` (a file name or a path). Altium
-    titles the view with the sheet number in front, e.g. '[24] PD_Mon.SchDoc'.
+    can add a sheet number and a dirty marker, e.g. '[24] PD_Mon.SchDoc *'.
     An empty `document` means the active one: the only, or first, visible view."""
     views = document_views(children)
     if not document:
         return views[0] if views else None
     want = _norm(_file_name(document))
     for v in views:
-        title = _norm(v.text)
+        title = _norm(view_document(v.text))
         if title == want or title.endswith(" " + want) or title.endswith("]" + want):
             return v
     return None

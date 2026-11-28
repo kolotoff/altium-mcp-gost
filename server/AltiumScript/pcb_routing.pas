@@ -571,7 +571,8 @@ end;
 
 procedure RoutingCheckBaselineIndex(Board : IPCB_Board; Directory : String;
                                     IndexKeys, IndexHits : TStringList; IndexObjects : TInterfaceList);
-var Signature, Baseline : TStringList; I : Integer; HasDepths : Boolean;
+var Signature, Baseline, LegacySignature : TStringList; I : Integer;
+    HasDepths, HasContext : Boolean; CurrentText, CurrentRow : String;
 begin
     Signature:=TStringList.Create; Baseline:=TStringList.Create;
     try
@@ -582,13 +583,23 @@ begin
         HasDepths:=False;
         for I:=0 to Baseline.Count-1 do
             if Pos('routing-depths'+#9,Baseline[I])=1 then HasDepths:=True;
-        if not HasDepths then
-            for I:=Signature.Count-1 downto 0 do
-                if Pos('routing-depths'+#9,Signature[I])=1 then Signature.Delete(I);
-        if Baseline.IndexOf('routing-context-v1')<0 then
-            for I:=Signature.Count-1 downto 0 do
-                if Pos('routing-',Signature[I])=1 then Signature.Delete(I);
-        if Baseline.Text<>Signature.Text then begin RoutingFail('PCB changed since baseline snapshot; refresh and replan.'); Exit; end;
+        HasContext:=Baseline.IndexOf('routing-context-v1')>=0;
+        if HasDepths and HasContext then CurrentText:=Signature.Text
+        else
+        begin
+            LegacySignature:=TStringList.Create;
+            try
+                for I:=0 to Signature.Count-1 do
+                begin
+                    CurrentRow:=Signature[I];
+                    if (HasContext or (Pos('routing-',CurrentRow)<>1)) and
+                       (HasDepths or (Pos('routing-depths'+#9,CurrentRow)<>1)) then
+                        LegacySignature.Add(CurrentRow);
+                end;
+                CurrentText:=LegacySignature.Text;
+            finally LegacySignature.Free; end;
+        end;
+        if Baseline.Text<>CurrentText then begin RoutingFail('PCB changed since baseline snapshot; refresh and replan.'); Exit; end;
     finally
         Baseline.Free; Signature.Free;
     end;
@@ -1237,6 +1248,91 @@ begin
     else begin RoutingFail('Unsupported routing operation.'); Exit; end;
 end;
 
+{ Finish the exact text representation of an inventory already read by the
+  SDK. These routines consume files only and never access the PCB editor. }
+procedure RoutingFormatManagedTable(SourcePath, DestinationPath, Marker : String; Tokens : TStringList; SortRows : Boolean);
+var Rows : TStringList; I, StartAt, EndAt, Slot : Integer; TextLine, Tail : String;
+begin
+    Rows:=TStringList.Create;
+    try
+        Rows.LoadFromFile(SourcePath);
+        for I:=0 to Rows.Count-1 do
+        begin
+            TextLine:=Rows[I]; StartAt:=Pos(Marker,TextLine);
+            while StartAt>0 do
+            begin
+                Tail:=Copy(TextLine,StartAt+Length(Marker),Length(TextLine));
+                EndAt:=Pos('@@@',Tail);
+                if EndAt<2 then begin RoutingFail('Invalid managed floating-point marker.'); Exit; end;
+                Slot:=StrToInt(Copy(Tail,1,EndAt-1));
+                if (Slot<0) or (Slot>=Tokens.Count) then
+                begin RoutingFail('Missing managed floating-point marker.'); Exit; end;
+                TextLine:=Copy(TextLine,1,StartAt-1)+Tokens[Slot]+Copy(Tail,EndAt+3,Length(Tail));
+                StartAt:=Pos(Marker,TextLine);
+            end;
+            Rows[I]:=TextLine;
+        end;
+        if SortRows then Rows.Sort;
+        Rows.SaveToFile(DestinationPath);
+    finally Rows.Free; end;
+end;
+
+procedure RoutingFormatManagedInventory(Directory, SnapshotID, RequestID : String; var ReplyText : String);
+var Keys, Fields, Tokens, Witness, Tables : TStringList;
+    I, HighBits, LowBits, Exponent : Integer; Value : Double; Marker, Token, Source : String;
+begin
+    Keys:=TStringList.Create; Fields:=TStringList.Create; Tokens:=TStringList.Create;
+    Witness:=TStringList.Create; Tables:=TStringList.Create;
+    try
+        RoutingWrite(Directory+'\format-status.txt','reading exact binary values');
+        Source:=Directory+'\native-inventory';
+        Keys.LoadFromFile(Source+'\managed-float-keys.tsv');
+        Witness.Sorted:=True; Witness.Duplicates:=dupIgnore;
+        for I:=0 to Keys.Count-1 do
+        begin
+            RoutingSplit(Keys[I],#9,Fields);
+            if Fields.Count<>3 then begin RoutingFail('Invalid managed floating-point value.'); Exit; end;
+            HighBits:=StrToInt(Fields[0]); LowBits:=StrToInt(Fields[1]); Exponent:=StrToInt(Fields[2]);
+            if (LowBits<0) or (LowBits>=16777216) or (Exponent< -1074) or (Exponent>1023) then
+            begin RoutingFail('Managed floating-point value is out of range.'); Exit; end;
+            if HighBits=0 then
+            begin
+                if (LowBits<>0) or (Exponent<>0) then begin RoutingFail('Invalid managed zero.'); Exit; end;
+                Value:=0;
+            end
+            else
+            begin
+                if (Abs(HighBits)<268435456) or (Abs(HighBits)>536870911) then
+                begin RoutingFail('Invalid managed floating-point mantissa.'); Exit; end;
+                Value:=Abs(HighBits);
+                Value:=(Value*16777216.0+LowBits)/4503599627370496.0;
+                while Exponent>0 do begin Value:=Value*2.0; Dec(Exponent); end;
+                while Exponent<0 do begin Value:=Value*0.5; Inc(Exponent); end;
+                if HighBits<0 then Value:=-Value;
+            end;
+            Token:=StringReplace(FloatToStr(Value), ',', '.', MkSet(rfReplaceAll));
+            Tokens.Add(Token);
+            Witness.Add(Fields[0]+','+Fields[1]+','+Fields[2]+#9+Token);
+        end;
+        Marker:='@@@float-'+SnapshotID+'-';
+        Tables.Text:='board.tsv'+#13#10+'pads.tsv'+#13#10+'components.tsv'+#13#10+
+                     'arcs.tsv'+#13#10+'polygons.tsv'+#13#10+'board-signature.txt';
+        for I:=0 to Tables.Count-1 do
+        begin
+            RoutingWrite(Directory+'\format-status.txt',Tables[I]);
+            RoutingFormatManagedTable(Source+'\'+Tables[I],Directory+'\'+Tables[I],Marker,Tokens,Tables[I]='board-signature.txt');
+            if RoutingFailure<>'' then Exit;
+        end;
+        Witness.Sorted:=False;
+        Witness.Insert(0,'value'+#9+'text');
+        Witness.SaveToFile(Directory+'\routing-float-values.tsv');
+        RoutingWrite(Directory+'\format-status.txt','complete');
+        RoutingWrite(Directory+'\format-result.json','{"request_id":'+RoutingQuote(RequestID)+
+                     ',"snapshot_id":'+RoutingQuote(SnapshotID)+'}');
+        ReplyText:='{"formatted":true,"snapshot_id":'+RoutingQuote(SnapshotID)+'}';
+    finally Tables.Free; Witness.Free; Tokens.Free; Fields.Free; Keys.Free; end;
+end;
+
 procedure ExecutePCBRouting(var ReplyText : String);
 var Operation, Directory, SnapshotID, RequestID, ResponseText : String;
     Completed : Integer;
@@ -1244,8 +1340,21 @@ begin
     Operation:=Params.Values['operation']; Directory:=Params.Values['operation_directory'];
     SnapshotID:=Params.Values['snapshot_id']; RequestID:=Params.Values['request_id'];
     RoutingFailure:=''; Completed:=0; ResponseText:='';
+    { A resident guard can be the first board read after managed snapshot formatting. }
+    RoutingFloatValues:=nil;
     if not DirectoryExists(Directory) then
     begin ReplyText:='ERROR: Operation directory does not exist.'; Exit; end;
+    if Operation='format_managed_inventory' then
+    begin
+        try
+            RoutingFormatManagedInventory(Directory,SnapshotID,RequestID,ResponseText);
+        except
+            RoutingFail('The exact managed inventory text could not be formatted: '+ExceptionMessage);
+        end;
+        if RoutingFailure<>'' then ResponseText:='ERROR: '+RoutingFailure;
+        ReplyText:=ResponseText;
+        Exit;
+    end;
     try
         RoutingExecute(Operation,Directory,SnapshotID,RequestID,Completed,ResponseText);
     except

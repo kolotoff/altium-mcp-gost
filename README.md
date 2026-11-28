@@ -1048,15 +1048,23 @@ Files exchanged with the scripts are read and written the way Altium does: in th
 
 The optional Windows extension runs supported editor commands in Altium Designer's
 process. It uses the same public MCP tools and one native owner across both
-backends. With the adapter enabled, guarded routing batches use the managed
-command when the extension advertises it. Both baseline checks and the batch
-edits run in one editor request. The Python planner and full inventory
-reconciliation are shared across backends. Current snapshot exports include
-Altium's exact floating-point signature spellings for the managed checks.
-Earlier snapshots use DelphiScript for guarded apply. DelphiScript also handles native DRC,
-commands outside the extension's capability list, and calls the adapter can
-prove never started. A lost response keeps its receipt and blocks further
-Altium commands until its outcome is reconciled.
+backends. The managed capability list covers guarded routing operations,
+PCB and library inventory, project and variant operations, and selected
+editor and output commands. Both batch baseline checks and all batch edits
+run in one editor request. The Python planner and inventory reconciliation
+are shared across backends.
+
+The SDK reads standalone routing snapshots. A correlated file-only
+DelphiScript step preserves the exact Altium floating-point spellings and
+signature order that managed guards require. Earlier snapshots without these
+values use the resident guarded paths. When Undo or repour encounters a new
+floating-point value, the SDK captures the exact post-edit inventory in the
+same editor request. The file-only formatter completes the recorded inventory
+under the owner lock.
+
+Commands outside the advertised capabilities and commands refused before
+execution use the resident bridge. A lost response keeps its receipt and
+blocks further Altium commands until its outcome is reconciled.
 
 Build with a .NET SDK that supports the Altium installation's hosted framework and
 that installation's Altium SDK assemblies. Altium documents its SDK access and

@@ -130,5 +130,6 @@ class PendingCommand:
         return {
             **receipt,
             "pending": True,
-            "terminal_response_available": self.response(receipt["request_id"], legacy=True) is not None,
+            "terminal_response_available": receipt.get("transport") != "managed"
+            and self.response(receipt["request_id"], legacy=True) is not None,
         }

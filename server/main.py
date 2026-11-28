@@ -11,6 +11,7 @@ import logging.handlers
 import subprocess
 import math
 import tempfile
+from threading import Event as ThreadEvent
 from pathlib import Path
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 import sys
@@ -46,6 +47,7 @@ from server.altium_transport import PendingCommand, ResidentSession, atomic_json
 from server.managed_altium import ManagedAltium, ManagedOutcomeUnknown
 from server.project_validation import validate_project
 from server.routing_mcp import register_routing_tools
+from server import routing_audit
 
 from altium_files import long_path, read_altium_text, spec_with_long_library, write_altium_text
 from exchange_lock import ExchangeLock
@@ -188,6 +190,7 @@ MUTATING_COMMANDS = {
     "layout_duplicator_apply_groups", "save_current_document",
     "set_pcb_library_pad_shapes", "move_pcb_library_mechanical_layers",
     "copy_pcb_polygon_geometry", "copy_selected_fill_to_signal_layers",
+    "move_selected_vias", "delete_selected_vias", "move_selected_pads_and_touching_vias",
     "add_tented_vias_around_keepout_contour", "set_pcb_layer_names_by_id",
     "clear_pcb_route_tool_path_layer", "pcb_routing.batch", "pcb_routing.polygon",
     "pcb_routing.repour", "pcb_routing.undo",
@@ -266,6 +269,7 @@ mcp = FastMCP("AltiumMCP", instructions="Altium integration through the Model Co
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True)
 _resident_workflow: ContextVar[Optional[str]] = ContextVar("resident_workflow", default=None)
+_managed_watch_pid: ContextVar[Optional[int]] = ContextVar("managed_watch_pid", default=None)
 
 
 def _tool(read_only: bool = False):
@@ -645,6 +649,7 @@ class AltiumBridge:
         self._command_lock = asyncio.Lock()
         self._exchange_lock = ExchangeLock(EXCHANGE_DIR / "bridge.lock", EXCHANGE_DIR / "command.lock")
         self._pending = PendingCommand(EXCHANGE_DIR)
+        self._routing_inventory_receipt = EXCHANGE_DIR / "routing-inventory-pending.json"
         self._command_tasks = set()
         self._resident_enabled = os.environ.get("ALTIUM_MCP_REUSE_BRIDGE", "1") != "0"
         self._disabled_resident_groups: set[str] = set()
@@ -654,7 +659,14 @@ class AltiumBridge:
     def command_status(self) -> dict:
         """Inspect the pending receipt without invoking an Altium script."""
         try:
-            return self._pending.status()
+            status = self._pending.status()
+            if not status["pending"] and self._routing_inventory_receipt.is_file():
+                capture = self._read_routing_inventory_receipt()
+                return {"pending": True, "request_id": capture["response"]["request_id"],
+                        "command": f"pcb_routing_{capture['params']['operation']}",
+                        "operation_directory": capture["params"]["operation_directory"],
+                        "stage": "exact_inventory", "terminal_response_available": False}
+            return status
         except (OSError, ValueError) as error:
             return {"pending": True, "error": str(error)}
 
@@ -740,21 +752,32 @@ class AltiumBridge:
     async def _reconcile_pending_command(self):
         try:
             pending = self._pending.load()
-            if pending is None:
-                return None
-            response = self._pending.response(pending["request_id"], legacy=True)
-            if response is None and pending.get("transport") == "managed":
-                response = await self._managed.response(self.config.altium_exe_path, pending)
-                if response is not None:
-                    self._remember_managed_target(response)
-            if response is None:
-                return {
-                    "success": False,
-                    "error": "Previous Altium command is unresolved; inspect its status before retrying",
-                    "execution_state": "unknown",
-                    "pending_command": pending,
-                }
-            self._pending.archive(pending, response)
+            if pending is not None:
+                if pending.get("transport") == "managed":
+                    response = await self._managed.response(self.config.altium_exe_path, pending)
+                    if response is not None:
+                        self._remember_managed_target(response)
+                else:
+                    response = self._pending.response(pending["request_id"], legacy=True)
+                if response is None:
+                    return {
+                        "success": False,
+                        "error": "Previous Altium command is unresolved; inspect its status before retrying",
+                        "execution_state": "unknown",
+                        "pending_command": pending,
+                    }
+                if self._needs_routing_inventory(response):
+                    context = pending.get("routing_inventory_context")
+                    if not isinstance(context, dict):
+                        return {"success": False, "execution_state": "unknown", "pending_command": pending,
+                                "error": "The completed PCB edit needs an exact inventory, but its target context is missing."}
+                    self._stage_routing_inventory(context, response, pending)
+                self._pending.archive(pending, response)
+            if self._routing_inventory_receipt.is_file():
+                capture = self._read_routing_inventory_receipt()
+                result = await self._complete_routing_inventory(capture["params"], RESPONSE_TIMEOUT, capture["response"])
+                if not result.get("success"):
+                    return result
         except (OSError, ValueError) as error:
             return {"success": False, "error": str(error), "execution_state": "inspect_pending_receipt"}
         return None
@@ -762,6 +785,14 @@ class AltiumBridge:
     async def _execute_command(self, command: str, params: Dict[str, Any], timeout: float,
                                watcher: Optional[Callable[[asyncio.Event], Awaitable[None]]],
                                preflight: Optional[Callable[[], Optional[str]]] = None) -> Dict[str, Any]:
+        async with self.exclusive_execution(bridge_script=True) as problem:
+            if problem:
+                return problem
+            return await self._execute_under_owner(command, params, timeout, watcher, preflight)
+
+    async def _execute_under_owner(self, command: str, params: Dict[str, Any], timeout: float = RESPONSE_TIMEOUT,
+                                   watcher: Optional[Callable[[asyncio.Event], Awaitable[None]]] = None,
+                                   preflight: Optional[Callable[[], Optional[str]]] = None) -> Dict[str, Any]:
         if {"request_id", "command"} & params.keys():
             return {"success": False, "error": "Reserved transport fields cannot be overridden"}
         if command == "pcb_routing":
@@ -769,22 +800,133 @@ class AltiumBridge:
                 timeout = max(timeout, ROUTING_NATIVE_DRC_TIMEOUT)
             elif _is_mutating(command, params):
                 timeout = max(timeout, ROUTING_MUTATION_TIMEOUT)
-        async with self.exclusive_execution(bridge_script=True) as problem:
-            if problem:
-                return problem
-            try:
-                preflight_error = preflight() if preflight else None
-                if preflight_error:
-                    return {"success": False, "error": preflight_error}
+        try:
+            preflight_error = preflight() if preflight else None
+            if preflight_error:
+                return {"success": False, "error": preflight_error}
+            response = await self._try_managed_locked(command, params, timeout, watcher=watcher, preflight=preflight)
+            if response is None:
                 if watcher is None:
-                    response = await self._try_managed_locked(command, params, timeout)
-                    if response is None:
-                        response = await self._execute_command_locked(command, params, timeout)
+                    response = await self._execute_command_locked(command, params, timeout)
                 else:
                     response = await self._execute_watched(command, params, timeout, watcher)
-            except (OSError, ValueError) as error:
-                return {"success": False, "error": str(error), "execution_state": "inspect_pending_receipt"}
+            elif command == "pcb_routing" and self._needs_routing_inventory(response):
+                response = await self._complete_routing_inventory(params, timeout, response)
+        except (OSError, ValueError) as error:
+            return {"success": False, "error": str(error), "execution_state": "inspect_pending_receipt"}
         return _lift_failed_result(response)
+
+    @staticmethod
+    def _needs_routing_inventory(response):
+        result = response.get("result")
+        return response.get("success") and isinstance(result, dict) and (
+            result.get("needs_routing_format") is True or result.get("needs_exact_float_inventory") is True)
+
+    def _read_routing_inventory_receipt(self):
+        receipt = json.loads(read_altium_text(self._routing_inventory_receipt))
+        params = receipt.get("params") if isinstance(receipt, dict) else None
+        response = receipt.get("response") if isinstance(receipt, dict) else None
+        owner = receipt.get("owner") if isinstance(receipt, dict) else None
+        if (not isinstance(params, dict) or params.get("operation") not in ("snapshot", "undo", "repour")
+                or not all(isinstance(params.get(field), str) and params[field]
+                           for field in ("expected_board", "operation_directory", "snapshot_id"))
+                or not isinstance(response, dict) or not re.fullmatch(r"[0-9a-f]{32}", str(response.get("request_id")))
+                or not isinstance(owner, dict) or type(owner.get("pid")) is not int
+                or not all(isinstance(owner.get(field), str) and owner[field] for field in ("instance_id", "build"))):
+            raise ValueError("Invalid managed PCB inventory receipt")
+        return receipt
+
+    def _stage_routing_inventory(self, params, response, owner):
+        if not self._routing_inventory_receipt.is_file():
+            context = {field: params[field] for field in ("operation", "expected_board", "operation_directory", "snapshot_id")}
+            identity = {field: owner[field] for field in ("pid", "instance_id", "build")}
+            atomic_json(self._routing_inventory_receipt, {"params": context, "response": response, "owner": identity})
+
+    async def _complete_routing_inventory(self, params, timeout, response):
+        """Format exact values already captured in the original SDK editor request."""
+        try:
+            return await self._format_routing_inventory(params, timeout, response)
+        except (OSError, ValueError) as error:
+            return {"success": False, "request_id": response["request_id"], "execution_state": "inspect_pending_receipt",
+                    "error": f"The managed PCB operation completed, but its inventory remains unresolved: {error}"}
+
+    @staticmethod
+    def _inventory_format_id(directory, snapshot_id):
+        try:
+            result = json.loads(read_altium_text(directory / "format-result.json"))
+        except (OSError, ValueError):
+            return None
+        if (isinstance(result, dict) and result.get("snapshot_id") == snapshot_id
+                and re.fullmatch(r"[0-9a-f]{32}", str(result.get("request_id")))):
+            return result["request_id"]
+        return None
+
+    def _completed_inventory_formatter(self, params, request_id):
+        if request_id is None:
+            return None
+        try:
+            receipt = json.loads(read_altium_text(self._pending.directory / f"completed-{request_id}.json"))
+        except (OSError, ValueError):
+            return None
+        if (isinstance(receipt, dict) and receipt.get("request_id") == request_id
+                and receipt.get("command") == "pcb_routing" and receipt.get("operation") == "format_managed_inventory"
+                and receipt.get("operation_directory") == params["operation_directory"]):
+            return self._pending.response(request_id, legacy=True)
+        return None
+
+    async def _format_routing_inventory(self, params, timeout, response):
+        directory = Path(params["operation_directory"])
+        receipt = self._read_routing_inventory_receipt()
+        if (any(params.get(field) != value for field, value in receipt["params"].items())
+                or receipt["response"]["request_id"] != response["request_id"]):
+            raise ValueError("The inventory receipt belongs to a different operation")
+        data = response["result"]
+        if data.get("needs_routing_format") is not True or data.get("snapshot_id") != params["snapshot_id"]:
+            raise ValueError("The managed extension did not stage the exact native inventory")
+        endpoint = await self._managed.endpoint(self.config.altium_exe_path)
+        if endpoint is None or any(getattr(endpoint, field) != value for field, value in receipt["owner"].items()):
+            raise ValueError("The original managed Altium instance is unavailable")
+
+        status_path = directory / "operation-status.json"
+        status = json.loads(read_altium_text(status_path))
+        if status.get("request_id") != response["request_id"]:
+            raise ValueError("The managed PCB operation receipt changed during reconciliation")
+        pending, finished = {
+            "snapshot": ("native_snapshot_complete_format_pending", "complete"),
+            "undo": ("native_undo_complete_inventory_pending", "complete_compare_restoration_required"),
+            "repour": ("native_repour_complete_inventory_pending", "complete_native_drc_not_checked"),
+        }[params["operation"]]
+        if status.get("phase") == pending:
+            format_id = self._inventory_format_id(directory, params["snapshot_id"])
+            formatted = self._completed_inventory_formatter(params, format_id)
+            if formatted is None or not formatted.get("success"):
+                formatted = await self._execute_command_locked(
+                    "pcb_routing", {**receipt["params"], "operation": "format_managed_inventory"}, timeout)
+            if not formatted.get("success"):
+                return {**formatted, "request_id": response["request_id"], "format_request_id": formatted.get("request_id")}
+            result = formatted.get("result")
+            if isinstance(result, str):
+                result = json.loads(result)
+            if (not isinstance(result, dict) or result.get("formatted") is not True
+                    or result.get("snapshot_id") != params["snapshot_id"]
+                    or self._inventory_format_id(directory, params["snapshot_id"]) != formatted.get("request_id")):
+                raise ValueError("The formatter did not confirm the exact native inventory")
+            for table in ("layers", "connections", "nets", "rules", "tracks", "vias"):
+                name = f"{table}.tsv"
+                shutil.copyfile(directory / "native-inventory" / name, directory / name)
+            write_altium_text(directory / "inventory-status.txt", "complete\r\n")
+            status.update(phase=finished, format_request_id=formatted.get("request_id"))
+        if status.get("phase") != finished or not re.fullmatch(r"[0-9a-f]{32}", str(status.get("format_request_id"))):
+            raise ValueError("There is no correlated inventory format receipt")
+        board = routing_audit.read_inventory(directory)["board"]
+        if (not routing_audit.same_board(board["board_file"], params["expected_board"])
+                or board.get("snapshot_id") != params["snapshot_id"]):
+            raise ValueError("The staged inventory did not confirm the exact PCB and snapshot")
+        atomic_json(status_path, status)
+        self._routing_inventory_receipt.unlink()
+        result = {key: value for key, value in data.items() if key != "needs_routing_format"
+                  and (key != "snapshot_id" or params["operation"] == "snapshot")}
+        return {**response, "result": result}
 
     @staticmethod
     def _remember_managed_target(result: dict) -> None:
@@ -798,16 +940,23 @@ class AltiumBridge:
                     logger.warning("Could not remember the Altium SDK target in %s: %s", filename, error)
 
     async def _try_managed_locked(self, command: str, params: Dict[str, Any],
-                                  timeout: float) -> Optional[Dict[str, Any]]:
+                                  timeout: float,
+                                  watcher: Optional[Callable[[asyncio.Event], Awaitable[None]]] = None,
+                                  preflight: Optional[Callable[[], Optional[str]]] = None,
+                                  ) -> Optional[Dict[str, Any]]:
         """Try the SDK adapter while holding the existing native owner lock."""
         if (not self._managed_enabled or STUCK_MARKER.exists()
                 or Path(self.config.script_path).resolve() != DEFAULT_SCRIPT_PATH.resolve()):
             return None
-        guarded_batch = command == "pcb_routing" and params.get("operation") == "batch"
-        managed_command = "pcb_routing_batch" if guarded_batch else command
+        routing_operation = params.get("operation") if command == "pcb_routing" else None
+        managed_routing = routing_operation in ("batch", "snapshot", "rules", "select", "native_drc", "polygon", "undo", "repour")
+        managed_command = f"pcb_routing_{routing_operation}" if managed_routing else command
+        if command in {"query_objects", "which_rule", "query_restore"} and (EXCHANGE_DIR / "query_selection.txt").is_file():
+            # The resident selection journal stores native addresses owned by the resident implementation.
+            return None
         workflow = _resident_workflow.get()
         resident = ResidentSession.load(EXCHANGE_DIR)
-        if (not guarded_batch and workflow is None and command in script_bundle.ROUTING_COMMANDS and resident is not None
+        if (not managed_routing and workflow is None and command in script_bundle.ROUTING_COMMANDS and resident is not None
                 and resident.lease.exists() and self._resident_may_own_marker(resident)):
             bundle = self._resident_bundle(command)
             if bundle is not None and bundle.stem.rsplit("_", 1)[-1] == resident.bundle_key:
@@ -816,6 +965,8 @@ class AltiumBridge:
         endpoint = await self._managed.endpoint(self.config.altium_exe_path)
         if endpoint is None or managed_command not in endpoint.commands:
             return None
+        if watcher is not None and managed_command not in endpoint.watched_commands:
+            return None
         if workflow and not script_bundle.RESIDENT_COMMAND_GROUPS[workflow] <= endpoint.commands:
             # Partially migrated workflows would otherwise retire their own
             # resident script and pay for another launch at the next step.
@@ -823,8 +974,12 @@ class AltiumBridge:
         problem = altium_limit_problem()
         if problem:
             return {"success": False, "error": f"Not running '{command}': {problem}"}
-        if not await self._retire_resident(resident, defer_if_live=True):
+        if not await self._retire_resident(resident, defer_if_live=True,
+                                           timeout=RESIDENT_SETTLING_PICKUP_TIMEOUT):
             return {"success": False, "execution_state": "not_started", "error": RESIDENT_SETTLING_ERROR}
+        if watcher is not None and preflight is not None:
+            if error := preflight():
+                return {"success": False, "execution_state": "not_started", "error": error}
 
         request_id = uuid.uuid4().hex
         receipt = {
@@ -832,9 +987,31 @@ class AltiumBridge:
             "operation_directory": params.get("operation_directory"), "transport": "managed",
             "pid": endpoint.pid, "instance_id": endpoint.instance_id, "build": endpoint.build,
         }
+        if managed_command in ("pcb_routing_snapshot", "pcb_routing_undo", "pcb_routing_repour"):
+            receipt["routing_inventory_context"] = {
+                field: params.get(field) for field in ("operation", "expected_board", "operation_directory", "snapshot_id")
+            }
+        observe = None
+        options = {}
+        if managed_command in {"take_view_screenshot", "create_pcb_rule", "query_objects", "which_rule", "query_restore"}:
+            try:
+                remembered = read_altium_text(EXCHANGE_DIR / "last_board.txt").partition("\n")[0].strip()
+            except OSError:
+                remembered = ""
+            params = {**params, "remembered_board_path": remembered}
+        if watcher is not None:
+            observe = asyncio.create_task(self._watch_managed_start(endpoint, request_id, watcher))
+            if command == "run_drc":
+                def heartbeat():
+                    try:
+                        return PROGRESS_FILE.stat().st_mtime_ns
+                    except OSError:
+                        return None
+
+                options = {"heartbeat": heartbeat, "max_timeout": RESPONSE_TIMEOUT_MAX}
         try:
             reply = await self._managed.execute(
-                endpoint, request_id, managed_command, params, timeout, lambda: self._pending.write(receipt),
+                endpoint, request_id, managed_command, params, timeout, lambda: self._pending.write(receipt), **options,
             )
         except ManagedOutcomeUnknown as error:
             logger.warning("Managed Altium SDK command %s (request_id=%s, pid=%s, build=%s) unresolved: %s",
@@ -845,6 +1022,10 @@ class AltiumBridge:
                          "Inspect the pending command and design before retrying.",
                 "request_id": request_id, "execution_state": "unknown", "pending_command": receipt,
             }
+        finally:
+            if observe is not None:
+                observe.cancel()
+                await asyncio.gather(observe, return_exceptions=True)
         if reply is None:
             return None
         state, result = reply
@@ -858,10 +1039,23 @@ class AltiumBridge:
             logger.warning("Managed Altium SDK command %s (request_id=%s, pid=%s, build=%s) needs reconciliation",
                            managed_command, request_id, endpoint.pid, endpoint.build)
             return {**response, "pending_command": receipt}
+        if self._needs_routing_inventory(response):
+            self._stage_routing_inventory(receipt["routing_inventory_context"], response, receipt)
         self._pending.archive(receipt, response)
         logger.info("Managed Altium SDK command %s (request_id=%s, pid=%s, build=%s)",
                     managed_command, request_id, endpoint.pid, endpoint.build)
         return response
+
+    async def _watch_managed_start(self, endpoint, request_id: str, watcher):
+        while not await self._managed.native_started(endpoint, request_id):
+            await asyncio.sleep(0.1)
+        # A watcher can close its dialog. Only the editor's terminal reply or
+        # receipt recovery can establish that managed execution actually ended.
+        token = _managed_watch_pid.set(endpoint.pid)
+        try:
+            await watcher(asyncio.Event())
+        finally:
+            _managed_watch_pid.reset(token)
 
     async def _execute_watched(self, command: str, params: Dict[str, Any], timeout: float,
                                watcher: Callable[[asyncio.Event], Awaitable[None]]) -> Dict[str, Any]:
@@ -979,13 +1173,13 @@ class AltiumBridge:
 
     @staticmethod
     async def _retire_resident(session: Optional[ResidentSession], *,
-                               defer_if_live: bool = False) -> bool:
+                               defer_if_live: bool = False, timeout: Optional[float] = None) -> bool:
         """Withdraw the lease and wait for the native idle loop to exit."""
         if session is None:
             return True
         session.lease.unlink(missing_ok=True)
         began = time.monotonic()
-        deadline = began + RESIDENT_DRAIN_TIMEOUT
+        deadline = began + (RESIDENT_DRAIN_TIMEOUT if timeout is None else timeout)
         while session.ready.exists():
             if session.settling.exists():
                 deadline = max(deadline, began + RESIDENT_SETTLING_PICKUP_TIMEOUT)
@@ -1087,6 +1281,8 @@ class AltiumBridge:
                 "created_unix": time.time(),
                 "operation_directory": params.get("operation_directory"),
             }
+            if command == "pcb_routing" and params.get("operation") == "format_managed_inventory":
+                receipt["operation"] = "format_managed_inventory"
             payload = {"command": command, "request_id": request_id, **params}
             logger.info("Dispatching %s (request_id=%s)", command, request_id)
 
@@ -2589,6 +2785,15 @@ def _restore_snapshot_files(snap_dir: Path, entries: List[dict]) -> Tuple[List[s
     return restored, failed
 
 
+async def _rollback_editor_step(sb, command, params, make_script, dialogs):
+    # rollback_altium_script already holds the native owner across all steps.
+    response = await altium_bridge._try_managed_locked(command, params, 30.0)
+    if response is None:
+        return await asyncio.to_thread(sb.run_quick, make_script(), 30.0, dialogs)
+    result = response.get("result")
+    return result if response.get("success") and isinstance(result, str) else None
+
+
 @_tool()
 @_serialized_sandbox
 async def rollback_altium_script(ctx: Context, run_id: str, discard_unsaved: bool = False) -> str:
@@ -2671,7 +2876,8 @@ async def rollback_altium_script(ctx: Context, run_id: str, discard_unsaved: boo
     # Dialogs the helpers closed (a Save prompt would otherwise hang them)
     dialogs = []
     # The state now: the user may have edited a document since the run
-    text = await asyncio.to_thread(sb.run_quick, sandbox.state_script(paths), 30.0, dialogs)
+    text = await _rollback_editor_step(sb, "rollback_editor_state", {"paths": paths},
+                                       lambda: sandbox.state_script(paths), dialogs)
     if text is None:
         return json.dumps({"success": False, "error": "Altium did not report the documents' state; "
                                                       "nothing was restored", "dialogs_closed": dialogs})
@@ -2700,9 +2906,9 @@ async def rollback_altium_script(ctx: Context, run_id: str, discard_unsaved: boo
             refused["left_unsaved_by_run"] = left_by_run
         return json.dumps(refused, indent=2)
 
-    closed = await asyncio.to_thread(
-        sb.run_quick, sandbox.close_script(paths, discard_unsaved=discard_unsaved), 30.0, dialogs
-    )
+    closed = await _rollback_editor_step(sb, "rollback_close_editors",
+                                         {"paths": paths, "discard_unsaved": discard_unsaved},
+                                         lambda: sandbox.close_script(paths, discard_unsaved=discard_unsaved), dialogs)
     if closed is None:
         return json.dumps({"success": False, "error": "Altium did not close the documents; nothing "
                                                       "was restored", "dialogs_closed": dialogs})
@@ -2722,7 +2928,8 @@ async def rollback_altium_script(ctx: Context, run_id: str, discard_unsaved: boo
                     key=lambda p: not p.lower().endswith(".prjpcb"))
     reopened = []
     if reopen:
-        reply = await asyncio.to_thread(sb.run_quick, sandbox.reopen_script(reopen), 30.0, dialogs)
+        reply = await _rollback_editor_step(sb, "rollback_reopen_editors", {"paths": reopen},
+                                            lambda: sandbox.reopen_script(reopen), dialogs)
         states, _ = sandbox.parse_states(reply)
         reopened = [p for p in reopen if states.get(p.lower()) == "open"]
     sb.prune()
@@ -4609,7 +4816,7 @@ async def _run_query(command: str, params: dict) -> Tuple[Optional[dict], str]:
 
     errors: list = []
     result, error = await _bridge_json(command, params,
-                                       watcher=lambda abort: pcb_query.watch_errors(errors, abort))
+                                       watcher=lambda abort: pcb_query.watch_errors(errors, abort, pid=_managed_watch_pid.get()))
     if errors and result is None:
         # Stopped mid-query (or failed after a dialog): put the selection back
         _, restore_error = await _bridge_json("query_restore", {"board_path": params.get("board_path", "")})
@@ -5785,7 +5992,7 @@ async def place_vias(ctx: Context, vias: list, diameter_mils: float, hole_mils: 
     return json.dumps(result, indent=2) if not isinstance(result, str) else result
 
 # Changes the design: a timeout leaves its outcome unknown, so no blind retry
-MUTATING_COMMANDS.add("create_vias")
+MUTATING_COMMANDS.update({"create_vias", "create_route_tracks"})
 
 
 def _check_area(area, what="area"):
@@ -7154,11 +7361,24 @@ async def get_screenshot(ctx: Context, target: str = None, view_type: str = None
     except screenshot_target.TargetError as e:
         return json.dumps({"success": False, "error": str(e)})
     if resolved is None:
-        return await _view_type_screenshot(view_type, zoom_to)
+        return await _capture_with_editor_owner(_view_type_screenshot, view_type, zoom_to)
     if zoom_to and resolved.kind != "document":
         return json.dumps({"success": False,
                            "error": "zoom_to works with target 'document' or 'document:<board>' only"})
+    if resolved.kind == "document" and (resolved.name or zoom_to):
+        return await _capture_with_editor_owner(_target_screenshot, resolved, zoom_to, open_if_closed)
     return await _target_screenshot(resolved, zoom_to, open_if_closed)
+
+
+async def _capture_with_editor_owner(capture, *args):
+    async def guarded():
+        # Focus, pixel capture and restoration share ownership of the editor.
+        async with altium_bridge.exclusive_execution(bridge_script=True) as problem:
+            if problem:
+                return json_dumps(problem)
+            return await capture(*args, execute=altium_bridge._execute_under_owner)
+
+    return await altium_bridge._finish_execution(guarded())
 
 
 def _altium_main_window():
@@ -7307,9 +7527,10 @@ def _run_dpi_aware(fn):
             set_dpi_context(previous)
 
 
-async def _target_screenshot(t, zoom_to, open_if_closed):
+async def _target_screenshot(t, zoom_to, open_if_closed, *, execute=None):
     logger.info(f"Screenshot of {t.describe()} (zoom_to={zoom_to}, open_if_closed={open_if_closed})")
     previous_window = win32gui.GetForegroundWindow()
+    capture_finished = ThreadEvent()
     info = {"success": True, "target": t.describe(), "switched_document": False,
             "opened_document": False, "closed_again": False, "restored_document": None}
     restore_path = opened_path = None
@@ -7318,7 +7539,7 @@ async def _target_screenshot(t, zoom_to, open_if_closed):
     # Only a named document (or a zoom) needs Altium itself; everything else
     # is read from the windows, so it also works while a dialog is open
     if t.kind == "document" and (t.name or zoom_to):
-        response = await altium_bridge.execute_command(
+        response = await execute(
             "focus_document", screenshot_target.focus_params(t, zoom_to, open_if_closed))
         if not response.get("success", False):
             await asyncio.to_thread(_return_foreground, previous_window)
@@ -7353,6 +7574,8 @@ async def _target_screenshot(t, zoom_to, open_if_closed):
         # has the foreground: a document Altium has just opened is not painted
         # until its frame is brought up (seen with a freshly opened board)
         try:
+            if capture_finished.is_set():
+                return {"success": False, "error": "Screenshot operation timed out"}
             _bring_to_front(hwnd)
         except Exception as e:
             logger.warning(f"Could not bring Altium to the front: {e}")
@@ -7434,8 +7657,10 @@ async def _target_screenshot(t, zoom_to, open_if_closed):
                 return refuse(cover)
             info["blank"] = screenshot_target.is_blank(img)
             info["paint_retries"] = tries
-        finally:
-            _return_foreground(previous_window)
+        except Exception as error:
+            return {"success": False, "error": f"Screenshot capture failed: {error}"}
+        if capture_finished.is_set():
+            return {"success": False, "error": "Screenshot operation timed out"}
         buffer = io.BytesIO()
         img.save(buffer, format='PNG')
         png_bytes = buffer.getvalue()
@@ -7452,9 +7677,10 @@ async def _target_screenshot(t, zoom_to, open_if_closed):
         except asyncio.TimeoutError:
             result = {"success": False, "error": "Screenshot operation timed out"}
     finally:
+        capture_finished.set()
         # Put Altium back the way it was, also when the capture failed
         if restore_path or opened_path:
-            back = await altium_bridge.execute_command(
+            back = await execute(
                 "focus_document", {"path": restore_path or "", "close_path": opened_path or "",
                                    "open_if_closed": "false"})
             ok = back.get("success", False)
@@ -7464,8 +7690,7 @@ async def _target_screenshot(t, zoom_to, open_if_closed):
             info["closed_again"] = bool(res.get("closed"))
             if not ok:
                 info["restore_error"] = back.get("error", "unknown error")
-            # That command brought Altium up again
-            await asyncio.to_thread(_return_foreground, previous_window)
+        await asyncio.to_thread(_return_foreground, previous_window)
 
     if not result.get("success", False):
         out = {"success": False, "target": t.describe(), "error": result.get("error", "unknown error")}
@@ -7476,11 +7701,12 @@ async def _target_screenshot(t, zoom_to, open_if_closed):
     return [json.dumps(info), MCPImage(data=result["png"], format="png")]
 
 
-async def _view_type_screenshot(view_type: str, zoom_to: list = None):
+async def _view_type_screenshot(view_type: str, zoom_to: list, *, execute):
     """The old get_screenshot: view_type 'pcb'/'sch' focuses some document of
     that kind (opening one when none is open) and captures the whole window."""
     logger.info(f"Taking screenshot of Altium {view_type} window (zoom_to={zoom_to})")
     previous_window = win32gui.GetForegroundWindow()
+    capture_finished = ThreadEvent()
 
     try:
         # First, execute the Altium command to ensure the right document type
@@ -7488,7 +7714,7 @@ async def _view_type_screenshot(view_type: str, zoom_to: list = None):
         params = {"view_type": view_type.lower()}
         if zoom_to:
             params["designators"] = zoom_to
-        response = await altium_bridge.execute_command(
+        response = await execute(
             "take_view_screenshot",
             params
         )
@@ -7604,7 +7830,6 @@ async def _view_type_screenshot(view_type: str, zoom_to: list = None):
                 # documents), so whoever was in front gets the foreground back.
                 activated = False
                 altium_pid = win32process.GetWindowThreadProcessId(hwnd)[1]
-                previous_pid = win32process.GetWindowThreadProcessId(previous_window)[1] if previous_window else 0
 
                 def altium_is_foreground():
                     # Altium owns several top-level windows; any of them
@@ -7613,6 +7838,8 @@ async def _view_type_screenshot(view_type: str, zoom_to: list = None):
                     return bool(fg) and win32process.GetWindowThreadProcessId(fg)[1] == altium_pid
 
                 try:
+                    if capture_finished.is_set():
+                        return {"success": False, "error": "Screenshot operation timed out"}
                     _bring_to_front(hwnd)
                     deadline = time.time() + 1.5
                     while time.time() < deadline:
@@ -7637,13 +7864,9 @@ async def _view_type_screenshot(view_type: str, zoom_to: list = None):
 
                 # Take screenshot using GDI functions instead of ImageGrab
                 try:
-                    try:
-                        img = _grab_window_image(hwnd, width, height)
-                    finally:
-                        # Not when the user has already moved on by themselves
-                        if previous_pid not in (0, altium_pid) and altium_is_foreground():
-                            _bring_to_front(previous_window)
-
+                    img = _grab_window_image(hwnd, width, height)
+                    if capture_finished.is_set():
+                        return {"success": False, "error": "Screenshot operation timed out"}
                     # Encode once: the same PNG bytes are returned and, when
                     # asked for, kept as a debug copy
                     buffer = io.BytesIO()
@@ -7689,6 +7912,9 @@ async def _view_type_screenshot(view_type: str, zoom_to: list = None):
         except asyncio.TimeoutError:
             logger.error("Screenshot thread timed out")
             return json.dumps({"success": False, "error": "Screenshot operation timed out"})
+        finally:
+            capture_finished.set()
+            await asyncio.to_thread(_return_foreground, previous_window)
 
         if not result.get("success", False):
             error_msg = result.get("error", "Unknown error")
@@ -8312,7 +8538,8 @@ async def run_drc(ctx: Context, board_path: str = "", max_violations: int = 200,
          "max_violations": drc.FILTER_FETCH if filtered else int(max_violations)},
         preflight=preflight,
         watcher=lambda _abort: drc.drive_dialog(
-            outcome, PROGRESS_FILE, executable=altium_bridge.config.altium_exe_path
+            outcome, PROGRESS_FILE, executable=altium_bridge.config.altium_exe_path,
+            pid=_managed_watch_pid.get(),
         ),
     )
 

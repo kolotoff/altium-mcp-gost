@@ -251,18 +251,23 @@ class WatchedCommandTest(unittest.TestCase):
 
 
 class RunQueryTest(unittest.TestCase):
-    def run_query(self, replies, dialog=None):
+    def run_query(self, replies, dialog=None, managed_pid=None):
         import main
         calls = []
 
         async def fake(command, params, timeout=None, watcher=None):
             calls.append(command)
             if watcher is not None:
-                await watcher(asyncio.Event())
+                token = main._managed_watch_pid.set(managed_pid)
+                try:
+                    await watcher(asyncio.Event())
+                finally:
+                    main._managed_watch_pid.reset(token)
             return replies[command]
 
-        async def watch_errors(errors, abort):
+        async def watch_errors(errors, abort, pid=None):
             # the dialogs Altium raised while the command ran
+            self.assertEqual(pid, managed_pid)
             errors.extend(dialog or [])
 
         with mock.patch.object(main.altium_bridge, "execute_command", fake), \
@@ -280,7 +285,7 @@ class RunQueryTest(unittest.TestCase):
 
     def test_plain_answer(self):
         replies = {"query_objects": {"success": True, "result": {"matched": 3}}}
-        (result, error), calls = self.run_query(replies)
+        (result, error), calls = self.run_query(replies, managed_pid=12345)
         self.assertEqual((result, error), ({"matched": 3}, ""))
         self.assertEqual(calls, ["query_objects"])
 

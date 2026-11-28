@@ -163,6 +163,179 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(bridge, "_execute_command_locked", side_effect=fallback):
             self.assertEqual((await bridge.execute_command("pcb_routing", params))["result"], "script")
 
+    async def test_watched_managed_timeout_keeps_receipt_and_ignores_resident_response(self):
+        bridge = main.AltiumBridge()
+        bridge._managed_enabled = True
+        bridge.config.script_path = str(main.DEFAULT_SCRIPT_PATH)
+        capabilities = frozenset({"run_drc"})
+        endpoint = ManagedEndpoint(42, "b" * 32, "test-build", "26.11", capabilities, capabilities)
+        observed = asyncio.Event()
+
+        async def watch(abort):
+            self.assertEqual(main._managed_watch_pid.get(), endpoint.pid)
+            abort.set()
+            observed.set()
+
+        async def execute(_endpoint, request_id, _command, _params, _timeout, before_send, **options):
+            self.assertIn("heartbeat", options)
+            before_send()
+            await asyncio.wait_for(observed.wait(), 1)
+            atomic_json(self.response, {"success": True, "request_id": request_id})
+            raise ManagedOutcomeUnknown("lost response")
+
+        ready = AsyncMock(side_effect=[False, True])
+        with patch.object(bridge._managed, "endpoint", new=AsyncMock(return_value=endpoint)), \
+                patch.object(bridge._managed, "native_started", new=ready), \
+                patch.object(bridge._managed, "execute", side_effect=execute), \
+                patch.object(bridge._managed, "response", new=AsyncMock(return_value=None)), \
+                patch.object(bridge, "_execute_watched", new=AsyncMock()) as script:
+            result = await bridge.execute_command("run_drc", {}, watcher=watch)
+            self.assertEqual(result["execution_state"], "unknown")
+            self.assertEqual(ready.await_count, 2)
+            self.assertFalse((await bridge.inspect_command_status())["terminal_response_available"])
+            self.assertEqual((await bridge.execute_command("run_drc", {}, watcher=watch))["execution_state"], "unknown")
+            script.assert_not_awaited()
+
+    def stage_inventory_tables(self, directory):
+        staging = directory / "native-inventory"
+        staging.mkdir()
+        for table in ("layers", "connections", "nets", "rules", "tracks", "vias"):
+            (staging / f"{table}.tsv").write_text(table, encoding="utf-8")
+
+    async def test_late_managed_undo_formats_the_original_capture_under_owner(self):
+        bridge = main.AltiumBridge()
+        directory = self.root / "undo"
+        directory.mkdir()
+        self.stage_inventory_tables(directory)
+        operation_id = "a" * 32
+        capture_id = "b" * 32
+        params = {"operation": "undo", "operation_directory": str(directory), "snapshot_id": "new-inventory",
+                  "expected_board": r"D:\fixtures\OnlyThisBoard.PcbDoc"}
+        atomic_json(directory / "operation-status.json", {
+            "phase": "native_undo_complete_inventory_pending", "completed_rows": 1, "request_id": operation_id,
+        })
+        terminal = {"success": True, "request_id": operation_id,
+                    "result": {"undo_requested": 1, "saved": False, "needs_routing_format": True,
+                               "snapshot_id": params["snapshot_id"]}}
+        endpoint = ManagedEndpoint(42, "b" * 32, "test-build", "26.11", frozenset({"pcb_routing_undo"}))
+        bridge._pending.write({"request_id": operation_id, "transport": "managed", "command": "pcb_routing_undo",
+                               "pid": endpoint.pid, "instance_id": endpoint.instance_id, "build": endpoint.build,
+                               "routing_inventory_context": params})
+
+        async def capture(command, arguments, _timeout):
+            self.assertTrue(bridge._command_lock.locked())
+            self.assertEqual(command, "pcb_routing")
+            self.assertEqual(arguments, {**params, "operation": "format_managed_inventory"})
+            atomic_json(directory / "format-result.json", {"request_id": capture_id, "snapshot_id": params["snapshot_id"]})
+            return {"success": True, "request_id": capture_id,
+                    "result": {"formatted": True, "snapshot_id": params["snapshot_id"]}}
+
+        inventory = {"board": {"board_file": params["expected_board"], "snapshot_id": params["snapshot_id"]}}
+        with patch.object(bridge._managed, "response", new=AsyncMock(return_value=terminal)), \
+                patch.object(bridge._managed, "endpoint", new=AsyncMock(return_value=endpoint)), \
+                patch.object(bridge, "_execute_command_locked", side_effect=capture) as script, \
+                patch.object(main.routing_audit, "read_inventory", return_value=inventory):
+            async with bridge.exclusive_execution(bridge_script=True) as problem:
+                self.assertIsNone(problem)
+            script.assert_awaited_once()
+        status = json.loads((directory / "operation-status.json").read_text(encoding="utf-8-sig"))
+        self.assertEqual(bridge.command_status(), {"pending": False})
+        self.assertEqual(status["format_request_id"], capture_id)
+        self.assertEqual(status["phase"], "complete_compare_restoration_required")
+
+    async def test_managed_snapshot_formats_the_existing_capture_without_reading_the_board_again(self):
+        bridge = main.AltiumBridge()
+        capture_id, format_id = "a" * 32, "b" * 32
+        params = {"operation": "snapshot", "operation_directory": str(self.root),
+                  "snapshot_id": "d" * 32, "expected_board": r"D:\fixtures\Snapshot.PcbDoc"}
+        status_path = self.root / "operation-status.json"
+        self.stage_inventory_tables(self.root)
+        atomic_json(status_path, {"request_id": capture_id, "phase": "native_snapshot_complete_format_pending"})
+        captured = {"success": True, "request_id": capture_id, "result": {
+            "exported": True, "snapshot_id": params["snapshot_id"], "needs_routing_format": True}}
+        endpoint = ManagedEndpoint(42, "b" * 32, "test-build", "26.11", frozenset({"pcb_routing_snapshot"}))
+        inventory = {"board": {"board_file": params["expected_board"], "snapshot_id": params["snapshot_id"]}}
+
+        async def format_capture(command, arguments, _timeout):
+            self.assertTrue(bridge._command_lock.locked())
+            self.assertEqual(command, "pcb_routing")
+            self.assertEqual(arguments, {**params, "operation": "format_managed_inventory"})
+            atomic_json(self.root / "format-result.json", {"request_id": format_id, "snapshot_id": params["snapshot_id"]})
+            return {"success": True, "request_id": format_id,
+                    "result": {"formatted": True, "snapshot_id": params["snapshot_id"]}}
+
+        bridge._pending.write({"request_id": capture_id, "transport": "managed", "command": "pcb_routing_snapshot",
+                               "pid": endpoint.pid, "instance_id": endpoint.instance_id, "build": endpoint.build,
+                               "routing_inventory_context": params})
+        with patch.object(bridge._managed, "response", new=AsyncMock(return_value=captured)), \
+                patch.object(bridge._managed, "endpoint", new=AsyncMock(return_value=endpoint)), \
+                patch.object(bridge, "_execute_command_locked", side_effect=format_capture) as script, \
+                patch.object(main.routing_audit, "read_inventory", return_value=inventory):
+            async with bridge.exclusive_execution(bridge_script=True) as problem:
+                self.assertIsNone(problem)
+            script.assert_awaited_once()
+        self.assertEqual(bridge.command_status(), {"pending": False})
+        status = json.loads(status_path.read_text(encoding="utf-8-sig"))
+        self.assertEqual((status["phase"], status["format_request_id"]), ("complete", format_id))
+
+    async def test_late_formatter_reply_publishes_without_reformatting(self):
+        bridge = main.AltiumBridge()
+        self.stage_inventory_tables(self.root)
+        capture_id, format_id = "a" * 32, "b" * 32
+        params = {"operation": "snapshot", "operation_directory": str(self.root),
+                  "snapshot_id": "d" * 32, "expected_board": r"D:\fixtures\Snapshot.PcbDoc"}
+        status_path = self.root / "operation-status.json"
+        atomic_json(status_path, {"request_id": capture_id, "phase": "native_snapshot_complete_format_pending"})
+        endpoint = ManagedEndpoint(42, "c" * 32, "test-build", "26.11", frozenset({"pcb_routing_snapshot"}))
+        bridge._stage_routing_inventory(params, {"success": True, "request_id": capture_id, "result": {
+            "exported": True, "snapshot_id": params["snapshot_id"], "needs_routing_format": True}},
+            {"pid": endpoint.pid, "instance_id": endpoint.instance_id, "build": endpoint.build})
+        bridge._pending.write({"request_id": format_id, "command": "pcb_routing", "operation": "format_managed_inventory",
+                               "operation_directory": str(self.root)})
+        atomic_json(self.root / "format-result.json", {"request_id": format_id, "snapshot_id": params["snapshot_id"]})
+        atomic_json(self.response, {"success": True, "request_id": format_id,
+                                    "result": {"formatted": True, "snapshot_id": params["snapshot_id"]}})
+        inventory = {"board": {"board_file": params["expected_board"], "snapshot_id": params["snapshot_id"]}}
+        with patch.object(bridge._managed, "endpoint", new=AsyncMock(return_value=endpoint)), \
+                patch.object(bridge, "_execute_command_locked", new=AsyncMock()) as script, \
+                patch.object(main.routing_audit, "read_inventory", return_value=inventory):
+            async with bridge.exclusive_execution(bridge_script=True) as problem:
+                self.assertIsNone(problem)
+            script.assert_not_awaited()
+        self.assertEqual(bridge.command_status(), {"pending": False})
+        self.assertEqual(json.loads(status_path.read_text(encoding="utf-8-sig"))["format_request_id"], format_id)
+        self.assertEqual((self.root / "vias.tsv").read_bytes(), (self.root / "native-inventory" / "vias.tsv").read_bytes())
+
+    async def test_capture_keeps_editor_owner_until_focus_is_restored(self):
+        bridge = main.AltiumBridge()
+        pixels_started, finish_pixels = asyncio.Event(), asyncio.Event()
+        commands = []
+
+        async def editor(command, params, _timeout):
+            self.assertTrue(bridge._command_lock.locked())
+            commands.append((command, params))
+            return {"success": True}
+
+        async def capture(*, execute):
+            await execute("focus_document", {"path": "capture.PcbDoc"})
+            pixels_started.set()
+            await finish_pixels.wait()
+            await execute("focus_document", {"path": "previous.SchDoc"})
+            return "captured"
+
+        with patch.object(main, "altium_bridge", bridge), \
+                patch.object(bridge, "_execute_command_locked", side_effect=editor):
+            screenshot = asyncio.create_task(main._capture_with_editor_owner(capture))
+            await asyncio.wait_for(pixels_started.wait(), 1)
+            competing = asyncio.create_task(bridge.execute_command("list_open_documents", {}))
+            await asyncio.sleep(0)
+            self.assertEqual(len(commands), 1)
+            finish_pixels.set()
+            self.assertEqual(await screenshot, "captured")
+            self.assertTrue((await competing)["success"])
+        self.assertEqual(commands, [("focus_document", {"path": "capture.PcbDoc"}),
+                                    ("focus_document", {"path": "previous.SchDoc"}), ("list_open_documents", {})])
+
     async def test_guarded_batch_disconnect_keeps_its_receipt_and_owner(self):
         bridge = main.AltiumBridge()
         bridge._managed_enabled = True

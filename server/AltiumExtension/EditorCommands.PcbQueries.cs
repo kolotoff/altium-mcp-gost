@@ -1,0 +1,568 @@
+using System.Globalization;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Text.Json;
+using DXP;
+using PCB;
+
+namespace AltiumMcpSdk;
+
+internal sealed partial class EditorCommands
+{
+    private sealed record QueryArea(int Left, int Bottom, int Right, int Top);
+    private sealed record SavedQuerySelection(IPCB_Board Board, List<IPCB_Primitive> Objects)
+    {
+        internal bool FilterNeedsClear { get; set; }
+    }
+
+    private readonly Dictionary<string, SavedQuerySelection> savedQuerySelections =
+        new(StringComparer.OrdinalIgnoreCase);
+
+    private object ReadPcbQuery(JsonElement parameters, Action markNativeStarted)
+    {
+        string mm = StringParameter(parameters, "expr_mm"), mil = StringParameter(parameters, "expr_mil");
+        RequireUnambiguousQueryArguments(mm, mil);
+        var area = ReadQueryArea(StringParameter(parameters, "area"));
+        int limit = parameters.TryGetProperty("limit", out var value) && value.TryGetInt32(out int number)
+            ? number : 200;
+        if (limit is < 0 or > 1_000_000)
+            return Error("limit must be from 0 to 1,000,000");
+
+        var board = ResolveQueryBoard(parameters, markNativeStarted, out var failure);
+        if (board is null)
+            return failure!;
+        return WithQuerySelection(board, markNativeStarted, (saved, view) =>
+        {
+            string unit = QueryEngineUnit(board, saved, view);
+            string expression = QueryLayerNames(board, unit == "mil" ? mil : mm);
+            var items = RunNativeBoardQuery(saved, view, expression);
+            return (Unit: unit, Expression: expression, Items: items);
+        }, captured =>
+        {
+            var (unit, expression, items) = captured;
+            KeepQueryArea(board, items, area);
+            var counts = new Dictionary<string, int>(StringComparer.Ordinal);
+            var matches = new List<object>();
+            int noNet = 0;
+            foreach (var item in items)
+            {
+                var kind = item.GetState_ObjectID();
+                var name = QueryObjectKind(kind);
+                Increment(counts, name);
+                if (kind == TObjectId.ePolyObject && item.GetState_Net() is null &&
+                    item.GetState_Layer() is >= TV6_Layer.eV6_TopLayer and <= TV6_Layer.eV6_BottomLayer)
+                    noNet++;
+                if (matches.Count < limit)
+                    matches.Add(QueryObjectDetails(board, item));
+            }
+
+            var result = new Dictionary<string, object>
+            {
+                ["success"] = true, ["expression_run"] = expression, ["engine_unit"] = unit,
+                ["matched"] = items.Count, ["by_kind"] = counts, ["objects"] = matches,
+                ["board"] = board.GetState_FileName()
+            };
+            if (noNet > 0)
+                result.Add("copper_polygons_without_net", noNet);
+            return Success(result);
+        });
+    }
+
+    private object ReadPcbQueryRule(JsonElement parameters, Action markNativeStarted)
+    {
+        string name = StringParameter(parameters, "rule_kind");
+        if (!QueryRuleKinds.TryGetValue(name, out var kind))
+            return Error($"Unknown rule kind {name}");
+        bool unary = kind is TRuleKind.eRule_MaxMinWidth or TRuleKind.eRule_MaxMinHoleSize or
+            TRuleKind.eRule_RoutingViaStyle or TRuleKind.eRule_SolderMaskExpansion or
+            TRuleKind.eRule_PasteMaskExpansion or TRuleKind.eRule_PowerPlaneConnectStyle;
+        string aMm = StringParameter(parameters, "a_mm"), aMil = StringParameter(parameters, "a_mil");
+        string bMm = StringParameter(parameters, "b_mm"), bMil = StringParameter(parameters, "b_mil");
+        RequireUnambiguousQueryArguments(aMm, aMil, bMm, bMil);
+        if (unary && bMm.Length > 0)
+            return Error($"{name} rules apply to one object: leave object_b empty");
+        if (!unary && bMm.Length == 0)
+            return Error($"{name} rules apply between two objects: give object_b");
+        var areaA = ReadQueryArea(StringParameter(parameters, "area_a"));
+        var areaB = ReadQueryArea(StringParameter(parameters, "area_b"));
+
+        var board = ResolveQueryBoard(parameters, markNativeStarted, out var failure);
+        if (board is null)
+            return failure!;
+        return WithQuerySelection(board, markNativeStarted, (saved, view) =>
+        {
+            bool mil = QueryEngineUnit(board, saved, view) == "mil";
+            var a = RunNativeBoardQuery(saved, view, QueryLayerNames(board, mil ? aMil : aMm));
+            var b = unary ? new List<IPCB_Primitive>() :
+                RunNativeBoardQuery(saved, view, QueryLayerNames(board, mil ? bMil : bMm));
+            return (A: a, B: b);
+        }, captured =>
+        {
+            var (a, b) = captured;
+            KeepQueryArea(board, a, areaA);
+            KeepQueryArea(board, b, areaB);
+            if (unary && a.Count != 1)
+                return Error($"The expression must match exactly one object; object_a matched {a.Count}");
+            if (!unary && (a.Count != 1 || b.Count != 1))
+                return Error($"Each expression must match exactly one object; object_a matched {a.Count} and object_b {b.Count}");
+
+            var first = a[0];
+            var result = new Dictionary<string, object>
+            {
+                ["success"] = true, ["object_a"] = QueryObjectDetails(board, first), ["board"] = board.GetState_FileName()
+            };
+            IPCB_Primitive? second = null;
+            IPCB_Rule? rule;
+            if (unary)
+                rule = board.FindDominantRuleForObject(first, kind);
+            else
+            {
+                second = b[0];
+                result["object_b"] = QueryObjectDetails(board, second);
+                result["distance_mils"] = EDP.Utils.CoordToMils(board.PrimPrimDistance(first, second));
+                rule = board.FindDominantRuleForObjectPair(first, second, kind);
+            }
+
+            result["rule"] = rule?.GetState_Name() ?? "";
+            if (rule is not null)
+            {
+                result["descriptor"] = rule.GetState_DescriptorString() ?? "";
+                result["priority"] = rule.Priority();
+                result["enabled"] = rule.GetState_DRCEnabled();
+                result["scope1"] = rule.GetState_Scope1Expression() ?? "";
+                if (!unary)
+                    result["scope2"] = rule.GetState_Scope2Expression() ?? "";
+                if (kind == TRuleKind.eRule_Clearance)
+                    result["gap_mils"] = EDP.Utils.CoordToMils(((IPCB_ClearanceConstraint)rule).GetState_Gap());
+                if (kind is TRuleKind.eRule_Clearance or TRuleKind.eRule_MaxMinWidth or TRuleKind.eRule_MaxMinHoleSize or
+                    TRuleKind.eRule_RoutingViaStyle or TRuleKind.eRule_ShortCircuit or TRuleKind.eRule_HoleToHoleClearance or
+                    TRuleKind.eRule_SilkToSilkClearance or TRuleKind.eRule_SilkToSolderMaskClearance or TRuleKind.eRule_ComponentClearance)
+                {
+                    var violation = rule.ActualCheck(first, second!);
+                    if (violation is null && second is not null)
+                        violation = rule.ActualCheck(second, first);
+                    result["passes"] = violation is null;
+                }
+            }
+            return Success(result);
+        });
+    }
+
+    private object RestorePcbQuery(JsonElement parameters, Action markNativeStarted)
+    {
+        var board = ResolveQueryBoard(parameters, markNativeStarted, out var failure);
+        if (board is null)
+            return failure!;
+        string path = NormalizedProjectPath(board.GetState_FileName());
+        if (!savedQuerySelections.TryGetValue(path, out var saved))
+            return Success(new { success = true, restored = false });
+        if (!SameQueryBoard(board, saved.Board))
+            return QueryRecoveryError(path, "The saved selection belongs to a different editor instance");
+
+        markNativeStarted();
+        try
+        {
+            int selected = RestoreNativeQuerySelection(path, saved, QueryView(path));
+            return Success(new { success = true, restored = true, selected });
+        }
+        catch (Exception error)
+        {
+            return QueryRecoveryError(path, error.Message);
+        }
+    }
+
+    private object WithQuerySelection<T>(IPCB_Board board, Action markNativeStarted,
+        Func<SavedQuerySelection, IServerDocumentView, T> select, Func<T, object> evaluate)
+    {
+        string path = NormalizedProjectPath(board.GetState_FileName());
+        var view = QueryView(path);
+        if (savedQuerySelections.TryGetValue(path, out var prior))
+        {
+            if (!SameQueryBoard(board, prior.Board))
+                return QueryRecoveryError(path, "The saved selection belongs to a different editor instance");
+            markNativeStarted();
+            try
+            {
+                RestoreNativeQuerySelection(path, prior, view);
+            }
+            catch (Exception error)
+            {
+                return QueryRecoveryError(path, error.Message);
+            }
+        }
+
+        var saved = new SavedQuerySelection(board, ReadNativeQuerySelection(board));
+        savedQuerySelections.Add(path, saved);
+        markNativeStarted();
+        T selection = default!;
+        Exception? queryFailure = null;
+        try
+        {
+            selection = select(saved, view);
+        }
+        catch (Exception error)
+        {
+            queryFailure = error;
+        }
+        try
+        {
+            RestoreNativeQuerySelection(path, saved, QueryView(path));
+        }
+        catch (Exception error)
+        {
+            return QueryRecoveryError(path, error.Message);
+        }
+        if (queryFailure is not null)
+            return Error($"PCB query failed: {queryFailure.Message}");
+        try
+        {
+            return evaluate(selection);
+        }
+        catch (Exception error)
+        {
+            return Error($"Could not read the PCB query result: {error.Message}");
+        }
+    }
+
+    private static EditorReply QueryRecoveryError(string path, string detail) =>
+        Error($"Could not restore and verify the PCB query selection on {path}. {detail}", uncertain: true);
+
+    private IServerDocumentView QueryView(string expectedPath)
+    {
+        var view = client.GetCurrentView();
+        if (view is null || !ProjectPathsMatch(view.GetOwnerDocument()?.GetFileName(), expectedPath))
+            throw new InvalidOperationException("The PCB query requires the exact active editor view");
+        return view;
+    }
+
+    private IPCB_Board? ResolveQueryBoard(JsonElement parameters, Action markNativeStarted, out EditorReply? failure)
+    {
+        string requested = StringParameter(parameters, "board_path").Trim();
+        failure = null;
+        bool explicitTarget = requested.Length != 0;
+        var active = client.GetCurrentView()?.GetOwnerDocument();
+        if (explicitTarget && ProjectPathsMatch(active?.GetFileName(), requested))
+            return RequireActivePcb(requested);
+
+        if (!explicitTarget)
+        {
+            var workspace = client.GetDXPWorkspace();
+            var project = workspace?.DM_FocusedProject();
+            if (workspace is null || project is null)
+            {
+                failure = Error("No project is open");
+                return null;
+            }
+            if (SameProjectText(active?.GetKind(), "PCB"))
+                return RequireActivePcb("");
+            if (!parameters.TryGetProperty("remembered_board_path", out _))
+                throw new CommandUnavailable("Could not resolve the previously focused PCB");
+
+            string remembered = StringParameter(parameters, "remembered_board_path");
+            var prior = FindProjectEditor(remembered);
+            if (prior is not null && SameProjectText(prior.GetKind(), "PCB"))
+            {
+                markNativeStarted();
+                client.ShowDocument(prior);
+                if (ProjectPathsMatch(client.GetCurrentView()?.GetOwnerDocument()?.GetFileName(), remembered))
+                    return RequireActivePcb(remembered);
+            }
+
+            var candidates = CaptureDocuments(project, "PCB").ToList();
+            if (candidates.Count == 0)
+                candidates.AddRange(OtherCaptureProjects(workspace, project).SelectMany(other => CaptureDocuments(other, "PCB")));
+            if (candidates.Count == 0)
+            {
+                failure = Error("No PCB document found in any open project");
+                return null;
+            }
+            if (candidates.Count != 1)
+            {
+                string names = string.Join(", ", candidates.Take(6).Select(Path.GetFileName));
+                if (candidates.Count > 6)
+                    names += ", ...";
+                failure = Error($"The focused document is not a PCB, and {candidates.Count} PCB documents could be meant ({names}). " +
+                    "Not guessing: click the board's tab in Altium (or ask the user to), then retry; " +
+                    "the PCB tools then keep using that board.");
+                return null;
+            }
+            requested = candidates[0];
+        }
+
+        if (!Path.IsPathFullyQualified(requested) ||
+            !Path.GetExtension(requested).Equals(".PcbDoc", StringComparison.OrdinalIgnoreCase))
+            throw new CommandUnavailable("An explicit query target requires the exact .PcbDoc path");
+
+        var editor = FindProjectEditor(requested);
+        if (editor is null && !File.Exists(requested))
+        {
+            failure = Error(explicitTarget ? $"Board not found: {requested}" : "Found a PCB document but could not focus it");
+            return null;
+        }
+        markNativeStarted();
+        editor ??= client.OpenDocument("PCB", NormalizedProjectPath(requested));
+        if (editor is null || !SameProjectText(editor.GetKind(), "PCB") || !ProjectPathsMatch(editor.GetFileName(), requested))
+        {
+            failure = Error(explicitTarget ? $"Could not open the board {requested}" : "Found a PCB document but could not focus it",
+                uncertain: editor is not null);
+            return null;
+        }
+        client.ShowDocument(editor);
+        if (!ProjectPathsMatch(client.GetCurrentView()?.GetOwnerDocument()?.GetFileName(), requested))
+        {
+            failure = Error(explicitTarget ? $"Could not bring the board {requested} to the front" :
+                "Found a PCB document but could not focus it");
+            return null;
+        }
+        return RequireActivePcb(requested);
+    }
+
+    private static bool SameQueryBoard(IPCB_Board left, IPCB_Board right)
+    {
+        if (ReferenceEquals(left, right))
+            return true;
+        if (!Marshal.IsComObject(left) || !Marshal.IsComObject(right))
+            return false;
+        var previous = Marshal.GetIUnknownForObject(left);
+        try
+        {
+            var current = Marshal.GetIUnknownForObject(right);
+            try
+            {
+                return previous == current;
+            }
+            finally
+            {
+                Marshal.Release(current);
+            }
+        }
+        finally
+        {
+            Marshal.Release(previous);
+        }
+    }
+
+    private int RestoreNativeQuerySelection(string path, SavedQuerySelection saved, IServerDocumentView view)
+    {
+        var current = PCB.GlobalVars.PCBServer?.GetCurrentPCBBoard();
+        if (current is null || !SameQueryBoard(current, saved.Board))
+            throw new InvalidOperationException("The saved query selection belongs to a different instance of the PCB editor");
+
+        saved.Board.SelectedObjects_Clear();
+        if (saved.FilterNeedsClear)
+            ClearNativeQueryFilter(saved, view);
+        foreach (var item in saved.Objects)
+            item.SetState_Selected(true);
+        int selected = saved.Board.GetState_SelectecObjectCount();
+        if (selected != saved.Objects.Count || saved.Objects.Any(item => !item.GetState_Selected()))
+            throw new InvalidOperationException("The editor selection differs from the saved objects");
+        savedQuerySelections.Remove(path);
+        return selected;
+    }
+
+    private static List<IPCB_Primitive> ReadNativeQuerySelection(IPCB_Board board)
+    {
+        int count = board.GetState_SelectecObjectCount();
+        var selection = new List<IPCB_Primitive>(count);
+        for (int index = 0; index < count; index++)
+            selection.Add(board.GetState_SelectecObject(index) ??
+                throw new InvalidOperationException("Altium reported an empty object in the PCB selection"));
+        return selection;
+    }
+
+    private static List<IPCB_Primitive> RunNativeBoardQuery(SavedQuerySelection saved, IServerDocumentView view,
+        string expression)
+    {
+        RequireUnambiguousQueryArguments(expression);
+        saved.Board.SelectedObjects_Clear();
+        var arguments = new ParameterList();
+        arguments.AddParameter("Apply", "True");
+        arguments.AddParameter("Expr", expression);
+        arguments.AddParameter("Select", "True");
+        saved.FilterNeedsClear = true;
+        try
+        {
+            DXP.Utils.RunCommand("PCB:RunQuery", arguments.ToString(), view);
+            return ReadNativeQuerySelection(saved.Board);
+        }
+        finally
+        {
+            saved.Board.SelectedObjects_Clear();
+            ClearNativeQueryFilter(saved, view);
+        }
+    }
+
+    private static void ClearNativeQueryFilter(SavedQuerySelection saved, IServerDocumentView view)
+    {
+        DXP.Utils.RunCommand("PCB:RunQuery", "Clear=True", view);
+        saved.FilterNeedsClear = false;
+    }
+
+    private static void RequireUnambiguousQueryArguments(params string[] expressions)
+    {
+        if (expressions.Any(expression => expression.Contains(ParameterListConsts.ParametersSeparator, StringComparison.Ordinal)))
+            throw new CommandUnavailable("The installed SDK PCB query command cannot pass a literal '|' in an expression");
+    }
+
+    private static string QueryEngineUnit(IPCB_Board board, SavedQuerySelection saved, IServerDocumentView view)
+    {
+        var via = BoardObjects(board, TObjectId.eViaObject).FirstOrDefault() as IPCB_Via;
+        var track = via is null ? BoardObjects(board, TObjectId.eTrackObject).FirstOrDefault() as IPCB_Track : null;
+        if (via is null && track is null)
+            return "";
+        string kind = via is not null ? "IsVia" : "IsTrack";
+        string property = via is not null ? "HoleSize" : "Width";
+        int size = via?.GetState_HoleSize() ?? track!.GetState_Width();
+        string Probe(double value)
+        {
+            string low = (value * 0.999).ToString("0.######", CultureInfo.InvariantCulture);
+            string high = (value * 1.001).ToString("0.######", CultureInfo.InvariantCulture);
+            return $"{kind} And ({property} > {low}) And ({property} < {high})";
+        }
+        if (RunNativeBoardQuery(saved, view, Probe(EDP.Utils.CoordToMMs(size))).Count > 0)
+            return "mm";
+        return RunNativeBoardQuery(saved, view, Probe(EDP.Utils.CoordToMils(size))).Count > 0 ? "mil" : "";
+    }
+
+    private static string QueryLayerNames(IPCB_Board board, string expression)
+    {
+        var stack = board.GetState_LayerStack_V7();
+        if (stack is null)
+            return expression;
+        for (int layer = (int)TV6_Layer.eV6_TopLayer; layer <= (int)TV6_Layer.eV6_MultiLayer; layer++)
+        {
+            var id = new V7_Layer((TV6_Layer)layer);
+            if (id.IsNoLayer())
+                continue;
+            expression = QueryRenameLayer(expression, LayerName(id), QueryBoardLayerName(board, id));
+        }
+        if (!expression.Contains("Mechanical ", StringComparison.OrdinalIgnoreCase))
+            return expression;
+        for (int layer = 17; layer <= 1024; layer++)
+        {
+            string generic = $"Mechanical {layer}";
+            if (!expression.Contains($"'{generic}'", StringComparison.OrdinalIgnoreCase))
+                continue;
+            var id = V7_Layer.MechanicalLayer((ulong)layer);
+            expression = QueryRenameLayer(expression, generic, QueryBoardLayerName(board, id));
+        }
+        return expression;
+    }
+
+    private static string QueryRenameLayer(string expression, string generic, string named)
+    {
+        if (named.Length == 0 || named.Equals(generic, StringComparison.OrdinalIgnoreCase))
+            return expression;
+        return expression
+            .Replace($"OnLayer('{generic}')", $"OnLayer('{named}')", StringComparison.OrdinalIgnoreCase)
+            .Replace($"Layer = '{generic}'", $"Layer = '{named}'", StringComparison.OrdinalIgnoreCase)
+            .Replace($"Layer <> '{generic}'", $"Layer <> '{named}'", StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static string QueryBoardLayerName(IPCB_Board board, V7_LayerBase id)
+    {
+        try
+        {
+            var named = board.GetState_LayerStack_V7()?.GetState_LayerObject_V7(id)?.GetState_LayerName() ?? "";
+            return named.Equals(LayerName(id), StringComparison.OrdinalIgnoreCase) ? "" : named;
+        }
+        catch (COMException)
+        {
+            return "";
+        }
+    }
+
+    private static QueryArea? ReadQueryArea(string text)
+    {
+        if (text.Length == 0)
+            return null;
+        var coordinates = text.Split('|');
+        if (coordinates.Length != 4)
+            throw new CommandUnavailable("A query area requires four native coordinates");
+        int[] values = coordinates.Select(item => int.Parse(item, CultureInfo.InvariantCulture)).ToArray();
+        return new QueryArea(values[0], values[1], values[2], values[3]);
+    }
+
+    private static void KeepQueryArea(IPCB_Board board, List<IPCB_Primitive> items, QueryArea? area)
+    {
+        if (area is null)
+            return;
+        int x = board.GetState_XOrigin(), y = board.GetState_YOrigin();
+        items.RemoveAll(item =>
+        {
+            var bounds = item.BoundingRectangle();
+            return bounds.Left > x + area.Right || bounds.Right < x + area.Left ||
+                bounds.Bottom > y + area.Top || bounds.Top < y + area.Bottom;
+        });
+    }
+
+    private static string QueryObjectKind(TObjectId id) => id switch
+    {
+        TObjectId.eArcObject => "arc", TObjectId.ePadObject => "pad", TObjectId.eViaObject => "via",
+        TObjectId.eTrackObject => "track", TObjectId.eTextObject => "text", TObjectId.eFillObject => "fill",
+        TObjectId.eComponentObject => "component", TObjectId.ePolyObject => "polygon", TObjectId.eRegionObject => "region",
+        TObjectId.eNetObject => "net", TObjectId.eRuleObject => "rule", TObjectId.eDimensionObject => "dimension",
+        _ => $"object {(int)id}"
+    };
+
+    private static object QueryObjectDetails(IPCB_Board board, IPCB_Primitive item)
+    {
+        var id = item.GetState_ObjectID();
+        var result = new Dictionary<string, object> { ["kind"] = QueryObjectKind(id) };
+        switch (id)
+        {
+            case TObjectId.eComponentObject:
+                result["name"] = ComponentDesignator((IPCB_Component)item);
+                break;
+            case TObjectId.ePadObject:
+                var pad = (IPCB_Pad)item;
+                var owner = pad.GetState_Component();
+                result["name"] = owner is null ? pad.GetState_Name() : $"{ComponentDesignator(owner)}-{pad.GetState_Name()}";
+                break;
+            case TObjectId.ePolyObject:
+                result["name"] = ((IPCB_Polygon)item).GetState_Name() ?? "";
+                break;
+            case TObjectId.eRuleObject:
+                result["name"] = ((IPCB_Rule)item).GetState_Name() ?? "";
+                break;
+            case TObjectId.eNetObject:
+                result["name"] = ((IPCB_Net)item).GetState_Name() ?? "";
+                break;
+        }
+        if (id is TObjectId.eNetObject or TObjectId.eRuleObject)
+            return result;
+        if (id != TObjectId.eComponentObject)
+            result["net"] = NetName(item);
+        if (id == TObjectId.eViaObject)
+        {
+            var via = (IPCB_Via)item;
+            result["layer"] = $"{LayerName(via.GetState_LowLayer())} - {LayerName(via.GetState_HighLayer())}";
+        }
+        else
+        {
+            var layer = item.GetState_V7Layer();
+            result["layer"] = LayerName(layer);
+            string nativeName = QueryBoardLayerName(board, layer);
+            if (nativeName.Length != 0)
+                result["layer_name"] = nativeName;
+        }
+        var bounds = item.BoundingRectangle();
+        int x = board.GetState_XOrigin(), y = board.GetState_YOrigin();
+        result["left"] = EDP.Utils.CoordToMils(bounds.Left - x);
+        result["bottom"] = EDP.Utils.CoordToMils(bounds.Bottom - y);
+        result["right"] = EDP.Utils.CoordToMils(bounds.Right - x);
+        result["top"] = EDP.Utils.CoordToMils(bounds.Top - y);
+        return result;
+    }
+
+    private static readonly Dictionary<string, TRuleKind> QueryRuleKinds = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["clearance"] = TRuleKind.eRule_Clearance, ["width"] = TRuleKind.eRule_MaxMinWidth,
+        ["routing_via"] = TRuleKind.eRule_RoutingViaStyle, ["hole_size"] = TRuleKind.eRule_MaxMinHoleSize,
+        ["polygon_connect"] = TRuleKind.eRule_PolygonConnectStyle, ["plane_connect"] = TRuleKind.eRule_PowerPlaneConnectStyle,
+        ["solder_mask_expansion"] = TRuleKind.eRule_SolderMaskExpansion, ["paste_mask_expansion"] = TRuleKind.eRule_PasteMaskExpansion,
+        ["short_circuit"] = TRuleKind.eRule_ShortCircuit, ["hole_to_hole"] = TRuleKind.eRule_HoleToHoleClearance,
+        ["silk_to_silk"] = TRuleKind.eRule_SilkToSilkClearance, ["silk_to_mask"] = TRuleKind.eRule_SilkToSolderMaskClearance,
+        ["component_clearance"] = TRuleKind.eRule_ComponentClearance
+    };
+}

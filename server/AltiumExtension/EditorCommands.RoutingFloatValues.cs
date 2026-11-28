@@ -5,7 +5,10 @@ namespace AltiumMcpSdk;
 
 internal sealed partial class EditorCommands
 {
-    private sealed record RoutingFloatValues(byte[] Contents, Dictionary<RoutingFloatKey, string> Values)
+    private static RoutingFloatValues ProvisionalRoutingFloatValues(string snapshotId) =>
+        new([], [], $"@@@float-{snapshotId}-");
+
+    private sealed record RoutingFloatValues(byte[] Contents, Dictionary<RoutingFloatKey, string> Values, string? Marker = null)
     {
         internal const string FileName = "routing-float-values.tsv";
         private const string Header = "value\ttext";
@@ -32,12 +35,45 @@ internal sealed partial class EditorCommands
 
         internal string Format(double value)
         {
-            if (double.IsFinite(value) && Values.TryGetValue(RoutingFloatKey.FromDouble(value), out string? text))
+            if (!double.IsFinite(value))
+                throw new MissingRoutingFloatValue();
+            var key = RoutingFloatKey.FromDouble(value);
+            if (Values.TryGetValue(key, out string? text))
                 return text;
-            throw new MissingRoutingFloatValue();
+            if (Marker is null)
+                throw new MissingRoutingFloatValue();
+            text = RoutingFormat($"{Marker}{Values.Count}@@@");
+            Values.Add(key, text);
+            return text;
         }
 
-        internal void CopyTo(string directory) => File.WriteAllBytes(Path.Combine(directory, FileName), Contents);
+        internal void CopyTo(string directory)
+        {
+            if (Marker is null)
+            {
+                File.WriteAllBytes(Path.Combine(directory, FileName), Contents);
+                return;
+            }
+            File.WriteAllLines(Path.Combine(directory, "managed-float-keys.tsv"), Values.OrderBy(x => int.Parse(
+                x.Value[Marker.Length..^3], CultureInfo.InvariantCulture)).Select(x =>
+                RoutingFormat($"{x.Key.High}\t{x.Key.Low}\t{x.Key.Exponent}")));
+        }
+
+        internal RoutingFloatValues WithExactInteger(double value)
+        {
+            if (!double.IsFinite(value))
+                throw new MissingRoutingFloatValue();
+            var key = RoutingFloatKey.FromDouble(value);
+            if (Values.ContainsKey(key))
+                return this;
+            if (value != Math.Truncate(value) || Math.Abs(value) > 999_999_999_999_999)
+                throw new MissingRoutingFloatValue();
+            string token = ((long)value).ToString(CultureInfo.InvariantCulture);
+            var updated = new Dictionary<RoutingFloatKey, string>(Values) { [key] = token };
+            var rows = updated.Select(pair => RoutingFormat($"{pair.Key.High},{pair.Key.Low},{pair.Key.Exponent}\t{pair.Value}")).ToList();
+            rows.Sort(CompareRoutingRows);
+            return new RoutingFloatValues(RoutingUtf8.GetBytes(Header + "\r\n" + string.Join("\r\n", rows) + "\r\n"), updated);
+        }
     }
 
     private sealed class MissingRoutingFloatValue() : Exception("A PCB floating-point value differs from the baseline inventory");

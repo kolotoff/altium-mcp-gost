@@ -136,7 +136,7 @@ internal sealed partial class EditorCommands
         parameters.TryGetProperty(name, out var value) &&
         (value.ValueKind == JsonValueKind.True || value.ValueKind == JsonValueKind.String && value.GetString() == "true");
 
-    private void RequireExactRoutingView(IPCB_ServerInterface server, string path)
+    private IServerDocumentView RequireExactRoutingView(IPCB_ServerInterface server, string path)
     {
         var activeBoard = server.GetCurrentPCBBoard();
         if (activeBoard is null)
@@ -151,6 +151,7 @@ internal sealed partial class EditorCommands
             throw new RoutingBatchRejected("The active view has no PCB document.");
         if (RoutingUpperCase(document.GetFileName()) != RoutingUpperCase(path))
             throw new RoutingBatchRejected("The active document view must belong to the exact requested PCB.");
+        return view;
     }
 
     private static void ReadRoutingBatch(RoutingBatchReceipt receipt, List<RoutingRow> rows, RoutingMatches matches)

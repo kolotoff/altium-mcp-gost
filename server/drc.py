@@ -21,14 +21,14 @@ from typing import List, Optional
 
 from drc_classic import classic_fields
 from sandbox import _process_name, _window_text
-from win_processes import window_belongs_to
+from win_processes import window_belongs_to, window_process_id
 
 DIALOG_CLASS = "TDesignRuleCheckForm"
 RUN_BUTTON = "run design rule check"
 WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON = 0x0010, 0x0201, 0x0202, 0x0001
 
 
-def find_dialog(*, executable=None) -> Optional[int]:
+def find_dialog(*, executable=None, pid=None) -> Optional[int]:
     """The visible Design Rule Checker dialog of X2.EXE, if one is open."""
     from ctypes import wintypes
     user32 = ctypes.windll.user32
@@ -36,7 +36,7 @@ def find_dialog(*, executable=None) -> Optional[int]:
     proto = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 
     def top(hwnd, _):
-        if user32.IsWindowVisible(hwnd):
+        if user32.IsWindowVisible(hwnd) and (pid is None or window_process_id(hwnd) == pid):
             cls = ctypes.create_unicode_buffer(64)
             user32.GetClassNameW(hwnd, cls, 64)
             if cls.value == DIALOG_CLASS:
@@ -79,13 +79,13 @@ class DialogOutcome:
 
 async def drive_dialog(outcome: DialogOutcome, progress_file: Path, keep_alive: float = 5.0,
                        settle: float = 0.6, attempts: int = 3, press_wait: float = 5.0,
-                       *, executable=None) -> None:
+                       *, executable=None, pid=None) -> None:
     """Press Run in the Design Rule Checker dialog when it opens, then keep the
     bridge's progress file fresh while the check runs, so a long check is not
     taken for a hung command. Runs until cancelled by the caller."""
     user32 = ctypes.windll.user32
     while not outcome.pressed and not outcome.cancelled:
-        dialog = find_dialog(executable=executable)
+        dialog = find_dialog(executable=executable) if pid is None else find_dialog(executable=executable, pid=pid)
         if dialog is None:
             await asyncio.sleep(0.2)
             continue

@@ -30,8 +30,11 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
         string? InstanceId);
     private sealed record Reply(int Protocol, string? RequestId, string State, object Result);
     private sealed record Invocation(Reply Reply, long UiStart, long UiEnd);
-    private sealed record Completed(Reply Reply, byte[] Frame, object TimingsMs);
-    private sealed record Pending(Guid Id, long Accepted, TaskCompletionSource<byte[]> Completion);
+    private sealed record Completed(Reply Reply, byte[] Frame, object? TimingsMs);
+    private sealed record Pending(Guid Id, long Accepted, TaskCompletionSource<byte[]> Completion)
+    {
+        internal bool NativeStarted { get; set; }
+    }
     private static readonly Lazy<string?> HostVersion = new(() => Environment.ProcessPath is { } path
         ? FileVersionInfo.GetVersionInfo(path).ProductVersion : null);
 
@@ -144,7 +147,8 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
                 build = typeof(BridgePipe).Module.ModuleVersionId.ToString("N"),
                 version = HostVersion.Value,
                 commands = commands.Supported,
-                mutating_commands = commands.Mutations
+                mutating_commands = commands.Mutations,
+                watched_commands = commands.Watched
             }));
 
         if (request.InstanceId is not null && request.InstanceId != instanceId)
@@ -162,7 +166,14 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
             if (pending is { } existing)
             {
                 if (existing.Id != id)
-                    return Encode(Refused(request.RequestId, "The Altium editor is processing another managed bridge request"));
+                {
+                    var refusal = Terminal(request.RequestId, new EditorReply(false,
+                        Error: "The Altium editor is processing another managed bridge request",
+                        ExecutionState: "not_started"));
+                    byte[] frame = Encode(refusal);
+                    StoreCompleted(id, new Completed(refusal, frame, null));
+                    return frame;
+                }
                 result = existing.Completion.Task;
             }
             else
@@ -190,6 +201,7 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
                 instance_id = instanceId,
                 status = completed is { Reply.Result: EditorReply { ExecutionState: "unknown" } } ? "unknown"
                     : completed is not null ? "terminal" : pending?.Id == id ? "pending" : "unknown",
+                native_started = pending?.Id == id && pending.NativeStarted,
                 result = completed?.Reply.Result,
                 timings_ms = completed?.TimingsMs
             });
@@ -204,7 +216,7 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
             dispatcher.BeginInvoke((Action)(() =>
             {
                 long started = Stopwatch.GetTimestamp();
-                var reply = Execute(request);
+                var reply = Execute(request, owned);
                 onEditor.SetResult(new Invocation(reply, started, Stopwatch.GetTimestamp()));
             }));
         }
@@ -222,7 +234,7 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
         {
             frame = Encode(reply, ResponseLimit - 4096);
         }
-        catch (Exception error) when (error is IOException or JsonException or NotSupportedException)
+        catch (Exception error) when (error is IOException or JsonException or NotSupportedException or ArgumentException)
         {
             // The editor may already have completed, so this is a terminal error.
             reply = Terminal(request.RequestId, EditorCommands.Error("Managed bridge could not encode the Altium response",
@@ -233,33 +245,44 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
 
         lock (receiptLock)
         {
-            terminalReplies.Add(owned.Id, new Completed(reply, frame, new
+            StoreCompleted(owned.Id, new Completed(reply, frame, new
             {
                 accepted_to_ui = Stopwatch.GetElapsedTime(owned.Accepted, invocation.UiStart).TotalMilliseconds,
                 native_ui = Stopwatch.GetElapsedTime(invocation.UiStart, invocation.UiEnd).TotalMilliseconds,
                 encode = Stopwatch.GetElapsedTime(encodeStart, encodeEnd).TotalMilliseconds
             }));
-            receiptOrder.Enqueue(owned.Id);
-            receiptBytes += frame.Length;
-            while (receiptOrder.Count > MaximumReceipts || receiptBytes > ResponseLimit)
-            {
-                Guid oldest = receiptOrder.Dequeue();
-                receiptBytes -= terminalReplies[oldest].Frame.Length;
-                terminalReplies.Remove(oldest);
-            }
             pending = null;
         }
         owned.Completion.SetResult(frame);
     }
 
-    private Reply Execute(Request request)
+    // The caller holds receiptLock. A busy refusal belongs to its own request,
+    // so a lost refusal can be recovered without releasing the active request.
+    private void StoreCompleted(Guid id, Completed completed)
+    {
+        terminalReplies.Add(id, completed);
+        receiptOrder.Enqueue(id);
+        receiptBytes += completed.Frame.Length;
+        while (receiptOrder.Count > MaximumReceipts || receiptBytes > ResponseLimit)
+        {
+            Guid oldest = receiptOrder.Dequeue();
+            receiptBytes -= terminalReplies[oldest].Frame.Length;
+            terminalReplies.Remove(oldest);
+        }
+    }
+
+    private Reply Execute(Request request, Pending owned)
     {
         try
         {
             return Terminal(request.RequestId,
-                commands.RememberTargets(commands.Execute(request.Command!, request.Params, request.RequestId!)));
+                commands.RememberTargets(commands.Execute(request.Command!, request.Params, request.RequestId!, () =>
+                {
+                    lock (receiptLock)
+                        owned.NativeStarted = true;
+                })));
         }
-        catch (CommandUnavailable error)
+        catch (CommandUnavailable error) when (!owned.NativeStarted)
         {
             return Refused(request.RequestId, error.Message);
         }

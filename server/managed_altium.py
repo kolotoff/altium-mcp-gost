@@ -10,6 +10,7 @@ import os
 import re
 import time
 import uuid
+from typing import Callable
 
 import pywintypes
 import win32event
@@ -38,12 +39,26 @@ class ManagedEndpoint:
     build: str
     version: str
     commands: frozenset[str]
+    watched_commands: frozenset[str] = frozenset()
 
 
-def _wait_io(handle, operation, code: int, deadline: float) -> int:
+Deadline = float | Callable[[], float]
+
+
+def _deadline_value(deadline: Deadline) -> float:
+    return deadline() if callable(deadline) else deadline
+
+
+def _wait_io(handle, operation, code: int, deadline: Deadline) -> int:
     if code == ERROR_IO_PENDING:
-        milliseconds = max(0, math.ceil((deadline - time.monotonic()) * 1000))
-        if win32event.WaitForSingleObject(operation.hEvent, milliseconds) != win32event.WAIT_OBJECT_0:
+        while True:
+            milliseconds = max(0, math.ceil((_deadline_value(deadline) - time.monotonic()) * 1000))
+            if callable(deadline):
+                milliseconds = min(milliseconds, 250)
+            if win32event.WaitForSingleObject(operation.hEvent, milliseconds) == win32event.WAIT_OBJECT_0:
+                break
+            if callable(deadline) and time.monotonic() < deadline():
+                continue
             try:
                 win32file.CancelIo(handle)
             finally:
@@ -57,13 +72,13 @@ def _wait_io(handle, operation, code: int, deadline: float) -> int:
     return win32file.GetOverlappedResult(handle, operation, False)
 
 
-def _read_frame(handle, deadline: float) -> dict:
+def _read_frame(handle, deadline: Deadline) -> dict:
     data = bytearray()
     operation = pywintypes.OVERLAPPED()
     operation.hEvent = win32event.CreateEvent(None, True, False, None)
     try:
         buffer = win32file.AllocateReadBuffer(64 * 1024)
-        while time.monotonic() < deadline:
+        while time.monotonic() < _deadline_value(deadline):
             win32event.ResetEvent(operation.hEvent)
             code, _ = win32file.ReadFile(handle, buffer, operation)
             count = _wait_io(handle, operation, code, deadline)
@@ -93,7 +108,9 @@ def _write_frame(handle, frame: bytes, deadline: float) -> None:
         operation.hEvent.Close()
 
 
-def _exchange(pid: int, request: dict, timeout: float, before_send=None) -> tuple[str, dict] | None:
+def _exchange(pid: int, request: dict, timeout: float, before_send=None,
+              heartbeat: Callable[[], int | None] | None = None,
+              max_timeout: float | None = None) -> tuple[str, dict] | None:
     try:
         frame = json.dumps(request, ensure_ascii=False, allow_nan=False).encode("utf-8") + b"\n"
     except (TypeError, ValueError, UnicodeError):
@@ -118,10 +135,23 @@ def _exchange(pid: int, request: dict, timeout: float, before_send=None) -> tupl
             return None
         if before_send:
             before_send()
-        deadline = time.monotonic() + timeout
+        start = progress_at = time.monotonic()
+        marker = heartbeat() if heartbeat is not None else None
+        deadline = start + timeout
+        hard_deadline = start + max(timeout, max_timeout or timeout)
+
+        def response_deadline() -> float:
+            nonlocal marker, progress_at
+            assert heartbeat is not None
+            latest = heartbeat()
+            if latest is not None and latest != marker:
+                marker = latest
+                progress_at = time.monotonic()
+            return min(hard_deadline, progress_at + timeout)
+
         try:
             _write_frame(handle, frame, deadline)
-            reply = _read_frame(handle, deadline)
+            reply = _read_frame(handle, response_deadline if heartbeat is not None else deadline)
             if (
                 not isinstance(reply, dict)
                 or type(reply.get("protocol")) is not int or reply["protocol"] != PROTOCOL
@@ -174,14 +204,16 @@ class ManagedAltium:
             return None
         _, result = reply
         commands = result.get("commands")
+        watched = result.get("watched_commands", [])
         instance = result.get("instance_id")
         build = result.get("build")
         if (not result["success"] or result.get("pid") != pid
                 or not isinstance(instance, str) or not re.fullmatch(r"[0-9a-f]{32}", instance)
                 or not isinstance(build, str) or not build
-                or not isinstance(commands, list) or not all(isinstance(c, str) for c in commands)):
+                or not isinstance(commands, list) or not all(isinstance(c, str) for c in commands)
+                or not isinstance(watched, list) or not all(isinstance(c, str) and c in commands for c in watched)):
             return None
-        return ManagedEndpoint(pid, instance, build, str(result.get("version") or ""), frozenset(commands))
+        return ManagedEndpoint(pid, instance, build, str(result.get("version") or ""), frozenset(commands), frozenset(watched))
 
     def _find_endpoint(self, executable: str) -> ManagedEndpoint | None:
         try:
@@ -201,11 +233,27 @@ class ManagedAltium:
         return await asyncio.to_thread(self._find_endpoint, executable)
 
     async def execute(self, endpoint: ManagedEndpoint, request_id: str, command: str, params: dict,
-                      timeout: float, before_send) -> tuple[str, dict] | None:
+                      timeout: float, before_send, *, heartbeat=None, max_timeout=None) -> tuple[str, dict] | None:
         return await asyncio.to_thread(
             _exchange, endpoint.pid, _request(command, request_id, params, endpoint.instance_id),
-            timeout, before_send,
+            timeout, before_send, heartbeat, max_timeout,
         )
+
+    async def native_started(self, endpoint: ManagedEndpoint, request_id: str) -> bool:
+        try:
+            reply = await asyncio.to_thread(
+                _exchange, endpoint.pid, _request("status", uuid.uuid4().hex,
+                                                  {"target_request_id": request_id}, endpoint.instance_id),
+                PROBE_TIMEOUT,
+            )
+        except (OSError, ValueError):
+            return False
+        if reply is None or reply[0] != "terminal":
+            return False
+        _, status = reply
+        return (status.get("success") is True and status.get("pid") == endpoint.pid
+                and status.get("instance_id") == endpoint.instance_id and status.get("status") == "pending"
+                and status.get("native_started") is True)
 
     async def response(self, executable: str, receipt: dict) -> dict | None:
         pid, instance = receipt.get("pid"), receipt.get("instance_id")

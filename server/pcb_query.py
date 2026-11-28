@@ -16,7 +16,7 @@ import asyncio
 import ctypes
 import re
 from ctypes import wintypes
-from typing import List, Tuple
+from typing import List, Optional, Tuple
 
 import pcb_shapes
 from sandbox import _process_name
@@ -207,12 +207,20 @@ def _cls(h) -> str:
     return b.value
 
 
-def _error_dialogs():
+def _is_query_process(window, pid: Optional[int]) -> bool:
+    if pid is None:
+        return _process_name(window).lower() == "x2.exe"
+    owner = wintypes.DWORD()
+    ctypes.windll.user32.GetWindowThreadProcessId(window, ctypes.byref(owner))
+    return owner.value == pid
+
+
+def _error_dialogs(pid: Optional[int] = None):
     user32 = ctypes.windll.user32
     found = []
 
     def cb(h, _):
-        if user32.IsWindowVisible(h) and _cls(h) == "#32770" and _process_name(h).lower() == "x2.exe":
+        if user32.IsWindowVisible(h) and _cls(h) == "#32770" and _is_query_process(h, pid):
             kids = []
             user32.EnumChildWindows(h, _proto(lambda c, _: kids.append(c) or True), 0)
             message = next((_text(c) for c in kids
@@ -225,14 +233,14 @@ def _error_dialogs():
     return found
 
 
-def _message_boxes(title: str):
+def _message_boxes(title: str, pid: Optional[int] = None):
     user32 = ctypes.windll.user32
     found = []
 
     def cb(h, _):
         # Altium's own windows only: the text is asked for last
         if (user32.IsWindowVisible(h) and _cls(h) == "TMessageForm"
-                and _process_name(h).lower() == "x2.exe" and _text(h) == title):
+                and _is_query_process(h, pid) and _text(h) == title):
             found.append(h)
         return True
     user32.EnumWindows(_proto(cb), 0)
@@ -255,7 +263,7 @@ def _press_ok(box) -> None:
     user32.PostMessageW(ok, 0x0202, 0, lp)
 
 
-async def watch_errors(errors: List[str], abort: asyncio.Event) -> None:
+async def watch_errors(errors: List[str], abort: asyncio.Event, pid: Optional[int] = None) -> None:
     """Answer Altium's script error dialogs while a query runs. Runs until
     cancelled by the caller.
 
@@ -266,13 +274,13 @@ async def watch_errors(errors: List[str], abort: asyncio.Event) -> None:
     while True:
         # Altium's own "Error" box (comparing a text property with a number,
         # for one): its text is not readable, and closing it lets the query end
-        for h in _message_boxes("Error"):
+        for h in _message_boxes("Error", pid):
             errors.append("Altium reported an error while evaluating it (a property compared with a "
                           "value of the wrong type, e.g. Name = 1 instead of Name = '1'? Put each "
                           "comparison in brackets: IsComponent And Footprint = 'X' is read as "
                           "(IsComponent And Footprint) = 'X'; write IsComponent And (Footprint = 'X'))")
             _press_ok(h)
-        for h, message, ok in _error_dialogs():
+        for h, message, ok in _error_dialogs(pid):
             errors.append(" ".join(message.split()).replace(" Continue execution?", ""))
             if len(errors) == 1:
                 ctypes.windll.user32.SendMessageW(ok, 0x00F5, 0, 0)        # BM_CLICK: continue

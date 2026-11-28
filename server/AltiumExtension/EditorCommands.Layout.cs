@@ -271,17 +271,31 @@ internal sealed partial class EditorCommands
 
     private static void AppendRegionSegments(StringBuilder destination, BoardOrigin origin, IPCB_Primitive region)
     {
+        var outline = new StringBuilder();
         try
         {
             var shape = (IPCB_RegionShape)region;
             int count = shape.GetState_ShapeSegmentCount();
             for (int index = 0; index < count; index++)
-                AppendOutlineSegment(destination, origin, shape.GetState_ShapeSegment(index));
+                AppendOutlineSegment(outline, origin, shape.GetState_ShapeSegment(index));
         }
-        catch (Exception error) when (error is InvalidCastException or COMException)
+        catch (Exception error) when (error is InvalidCastException or COMException or NotImplementedException)
         {
-            throw new CommandUnavailable("The installed SDK could not read the PCB region's outline");
+            outline.Clear();
+            try
+            {
+                var shape = (IPCB_PolygonalShape)region;
+                int count = shape.GetState_ShapeSegmentCount();
+                for (int index = 0; index < count; index++)
+                    AppendOutlineSegment(outline, origin, shape.GetState_ShapeSegment(index));
+            }
+            catch (Exception alternative) when (alternative is InvalidCastException or COMException or NotImplementedException)
+            {
+                CSharpPlugin.SdkStartupLog.Write($"Region outline interfaces: 0x{error.HResult:X8}; 0x{alternative.HResult:X8}");
+                throw new CommandUnavailable("The installed SDK could not read the PCB region's outline");
+            }
         }
+        destination.Append(outline);
     }
 
     private static void AppendPour(StringBuilder destination, BoardOrigin origin, IPCB_Polygon pour)
@@ -293,13 +307,25 @@ internal sealed partial class EditorCommands
         {
             pour.Export_ToParameters(ref exported);
         }
-        catch (COMException)
+        catch (Exception error) when (error is COMException or NotImplementedException)
         {
-            throw new CommandUnavailable("The installed SDK could not export the polygon pour properties");
+            CSharpPlugin.SdkStartupLog.Write($"Polygon parameter export: {error.GetType().Name} 0x{error.HResult:X8}");
         }
         if (!TryReadExportedFlag(exported, "ObeyPolygonCutout", out bool obeyCutouts) ||
             !TryReadExportedFlag(exported, "OptimalVoidRotation", out bool optimalVoidRotation))
-            throw new CommandUnavailable("The installed SDK cannot return both exact polygon pour flags");
+        {
+            try
+            {
+                dynamic native = pour;
+                obeyCutouts = (bool)native.GetState_ObeyPolygonCutout();
+                optimalVoidRotation = (bool)native.GetState_OptimalVoidRotation();
+            }
+            catch (Exception error) when (error is COMException or NotImplementedException or Microsoft.CSharp.RuntimeBinder.RuntimeBinderException)
+            {
+                CSharpPlugin.SdkStartupLog.Write($"Polygon flags unavailable on {pour.GetState_Name()}: {error.Message}");
+                throw new CommandUnavailable("The installed SDK cannot return both exact polygon pour flags");
+            }
+        }
 
         destination.Append(CultureInfo.InvariantCulture,
             $"G|{LayerName(pour)}|{NetName(pour)}|{pour.GetState_Name()}|{(int)pour.GetState_PolyHatchStyle()}|{(int)pour.GetState_PourOver()}");

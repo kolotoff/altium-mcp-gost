@@ -231,7 +231,7 @@ class RoutingService:
                 )
             lines.append("\t".join((kind, net, key, str(layer))))
         directory = output_directory(output, "routing-inspection")
-        _baseline(before, directory)
+        _baseline(before, directory, include_float_values=True)
         (directory / "selectors.tsv").write_text(
             "\n".join(lines) + "\n", encoding="utf-8-sig"
         )
@@ -395,7 +395,7 @@ class RoutingService:
         if old and (old["net"] != net or int(old["layer_id"]) != layer):
             raise ValueError("Outline edits preserve the existing polygon net/layer")
         directory = output_directory(output, "routing-polygons")
-        _baseline(before, directory)
+        _baseline(before, directory, include_float_values=apply)
         lines = [
             "action\tname\tnet\tlayer_id\told_definition",
             "\t".join(
@@ -489,7 +489,7 @@ class RoutingService:
     async def repour(self, snapshot_directory, apply=False, output=""):
         before = audit.read_snapshot(Path(snapshot_directory))
         directory = output_directory(output, "routing-repour")
-        _baseline(before, directory)
+        _baseline(before, directory, include_float_values=apply)
         if not apply:
             return {
                 "success": True,
@@ -524,7 +524,7 @@ class RoutingService:
         if not 1 <= steps <= 256:
             raise ValueError("Undo requires 1-256 steps")
         directory = output_directory(output, "routing-undo")
-        _baseline(before, directory)
+        _baseline(before, directory, include_float_values=apply)
         if not apply:
             return {
                 "success": True,

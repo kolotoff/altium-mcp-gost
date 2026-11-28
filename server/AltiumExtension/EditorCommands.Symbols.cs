@@ -1,6 +1,5 @@
 using System.Globalization;
 using System.IO;
-using System.Text;
 using System.Text.Json;
 using DXP;
 using SCH;
@@ -354,7 +353,8 @@ internal sealed partial class EditorCommands
     };
 
     private sealed record SymbolPinSpec(string Number, string Name, EDP.TPinElectrical Electrical,
-        TRotationBy90 Orientation, DXP.Point Location, int Part, int? Length, bool? ShowName, bool? ShowDesignator);
+        TRotationBy90 Orientation, DXP.Point Location, int Part, int? Length, bool? ShowName, bool? ShowDesignator,
+        bool HasExplicitHorizontalOrientation = false);
 
     private sealed record SymbolGraphicSpec(TObjectId Kind, int Part, TSize Width, bool Solid,
         DXP.Point[] Points, int Radius = 0, int SecondaryRadius = 0,
@@ -362,38 +362,104 @@ internal sealed partial class EditorCommands
 
     private sealed record SymbolCreateSpec(string Name, string Description, string Designator, string Comment,
         int Parts, List<SymbolPinSpec> Pins, List<SymbolGraphicSpec> Graphics, int ExplicitGraphicsCount,
-        Dictionary<string, string> Parameters, Dictionary<string, string> PinDescriptions);
+        List<(string Name, string Value)> Parameters, Dictionary<string, string> PinDescriptions, SymbolFootprint? Footprint);
 
-    private object CreateSchematicSymbol(JsonElement parameters)
+    private sealed class SymbolRecordException(string message) : FormatException(message);
+
+    private static bool IsScriptProjectPath(string? path) =>
+        string.Equals(Path.GetExtension(path), ".PrjScr", StringComparison.OrdinalIgnoreCase);
+
+    private void RestoreSymbolDesignProject(string rememberedPath, Action markNativeStarted)
     {
-        var library = FocusedSymbolLibrary();
-        var document = client.GetCurrentView()?.GetOwnerDocument();
-        if (projectPath is null || library is null ||
-            !string.Equals(document?.GetKind(), "SCHLIB", StringComparison.OrdinalIgnoreCase) ||
-            !SameSymbolLibrary(document!.GetFileName(), library.GetState_DocumentName()))
-            throw new CommandUnavailable("The symbol editor does not have an active schematic library and design project");
+        var workspace = client.GetDXPWorkspace();
+        if (workspace is null)
+            return;
+        IDXPProject? selected = null;
+        for (int index = 0; index < workspace.DM_ProjectCount(); index++)
+        {
+            var candidate = workspace.DM_Projects(index);
+            string? path = candidate?.DM_ProjectFullPath();
+            if (candidate is null || IsScriptProjectPath(path))
+                continue;
+            selected ??= candidate;
+            if (rememberedPath.Length != 0 && ProjectPathsMatch(path, rememberedPath))
+            {
+                selected = candidate;
+                break;
+            }
+        }
+        if (selected is null)
+            return;
+        for (int index = 0; index < selected.DM_LogicalDocumentCount(); index++)
+        {
+            string? path = selected.DM_LogicalDocuments(index)?.DM_FullPath();
+            if (string.IsNullOrEmpty(path))
+                continue;
+            var document = client.GetDocumentByPath(path);
+            if (document is null || !ProjectPathsMatch(document.GetFileName(), path))
+                continue;
+            markNativeStarted();
+            client.ShowDocument(document);
+            break;
+        }
+    }
+
+    private object CreateSchematicSymbol(JsonElement parameters, Action markNativeStarted)
+    {
+        var target = FocusedSymbolBatchLibrary();
+        if (target is null)
+        {
+            var workspace = client.GetDXPWorkspace();
+            var focused = workspace?.DM_FocusedProject();
+            bool found = false;
+            if (workspace is not null)
+            {
+                for (int i = -1; i < workspace.DM_ProjectCount() && target is null; i++)
+                {
+                    var project = i < 0 ? focused : workspace.DM_Projects(i);
+                    if (project is null || (i >= 0 && ReferenceEquals(project, focused)))
+                        continue;
+                    for (int j = 0; j < project.DM_LogicalDocumentCount() && target is null; j++)
+                    {
+                        string? path = project.DM_LogicalDocuments(j)?.DM_FullPath();
+                        if (!string.Equals(Path.GetExtension(path), ".SchLib", StringComparison.OrdinalIgnoreCase))
+                            continue;
+                        found = true;
+                        if (FocusSymbolBatchLibrary(path!, markNativeStarted))
+                            target = FocusedSymbolBatchLibrary();
+                    }
+                }
+            }
+            if (target is null)
+                return Error(found ? "Found a SCHLIB document but could not focus it"
+                    : "No SCHLIB document found in any open project");
+        }
 
         string name = StringParameter(parameters, "symbol_name");
         if (name.Length == 0)
             return Error("Error: No component name provided");
 
-        var pins = SymbolStringArray(parameters, "pins");
-        var graphics = SymbolStringArray(parameters, "graphics");
-        bool referenceStyle = !parameters.TryGetProperty("reference_style", out var style) ||
-            style.ValueKind != JsonValueKind.False;
-        if (graphics.Count == 0 && referenceStyle)
-            throw new CommandUnavailable("Reference-styled symbols use the DelphiScript bridge");
+        var pins = ReadSingleSymbolRecords(parameters, "pins");
+        var graphics = ReadSingleSymbolRecords(parameters, "graphics");
+        bool referenceStyle = graphics.Count == 0 &&
+            (!parameters.TryGetProperty("reference_style", out var style) || style.ValueKind != JsonValueKind.False);
 
-        int partCount = 1;
-        if (parameters.TryGetProperty("part_count", out var count) && !count.TryGetInt32(out partCount))
-            throw new CommandUnavailable("The symbol part count could not be parsed");
-        var spec = ParseExplicitSymbol(name, StringParameter(parameters, "description"), partCount, pins, graphics);
+        SymbolCreateSpec spec;
+        ReferenceRules? rules;
+        try
+        {
+            int partCount = parameters.TryGetProperty("part_count", out var count)
+                ? SymbolInteger(count.GetRawText(), 1) : 1;
+            spec = ParseExplicitSymbol(name, StringParameter(parameters, "description"), partCount, pins, graphics);
+            rules = referenceStyle ? ReadReferenceRules(pins) : null;
+        }
+        catch (Exception error) when (error is FormatException or OverflowException)
+        {
+            return Error($"Exception during script execution: create_schematic_symbol: {error.Message}");
+        }
 
-        if (Symbols(library).Any(component =>
-            string.Equals(component.GetState_LibReference(), spec.Name, StringComparison.OrdinalIgnoreCase)))
-            throw new CommandUnavailable("Duplicate symbol handling uses the DelphiScript bridge");
-
-        CreateSymbolInLibrary(library, document, spec);
+        markNativeStarted();
+        CreateSymbolInLibrary(target.Value.Library, target.Value.Document, spec, rules);
         return Success(new
         {
             success = true,
@@ -403,6 +469,21 @@ internal sealed partial class EditorCommands
             document_saved = false,
             document_dirty = true
         });
+    }
+
+    private static List<string> ReadSingleSymbolRecords(JsonElement parameters, string key)
+    {
+        if (!parameters.TryGetProperty(key, out var array) || array.ValueKind != JsonValueKind.Array)
+            return [];
+        var records = new List<string>();
+        foreach (var entry in array.EnumerateArray())
+        {
+            // The resident string-array reader discards blank entries and reads scalar tokens as text.
+            string record = entry.ValueKind == JsonValueKind.String ? entry.GetString()! : entry.GetRawText();
+            if (record.Length != 0)
+                records.Add(record);
+        }
+        return records;
     }
 
     private static List<string> SymbolStringArray(JsonElement parameters, string key)
@@ -425,8 +506,7 @@ internal sealed partial class EditorCommands
         List<string> pinRecords, List<string> graphicRecords)
     {
         List<SymbolPinSpec> pins = [];
-        List<SymbolGraphicSpec> graphics = [];
-        var parameters = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        var parameters = new List<(string Name, string Value)>();
         var pinDescriptions = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
         string designator = "U?";
         string comment = "";
@@ -445,16 +525,23 @@ internal sealed partial class EditorCommands
                     case "Comment": comment = value; continue;
                     case "Manufacturer":
                         manufacturer = value;
-                        parameters["Manufacturer"] = value;
+                        SetParameter("Manufacturer", value);
                         continue;
-                    case "Parameter": SetSymbolPair(parameters, value); continue;
+                    case "Parameter":
+                        int split = value.IndexOf('|');
+                        if (split > 0)
+                            SetParameter(value[..split], value[(split + 1)..]);
+                        continue;
                     case "PinDescription": SetSymbolPair(pinDescriptions, value); continue;
                     case "CenterLabel" or "CenterLabelPosition" or "VerticalSeparators" or "NoVerticalSeparators" or
-                         "GroupDelimiter" or "GroupDelimiterYMM" or "SideSectionWidthMM":
+                         "GroupDelimiter" or "GroupDelimiterYMM":
                         // These records affect only the reference-style drawing.
                         continue;
+                    case "SideSectionWidthMM":
+                        _ = ReadReferenceGridIndex(value);
+                        continue;
                     case "Footprint" or "FootprintLibrary" or "FootprintLibraryPath":
-                        throw new CommandUnavailable("Symbol footprint model links use the DelphiScript bridge");
+                        continue;
                 }
             }
 
@@ -463,8 +550,6 @@ internal sealed partial class EditorCommands
             partCount = Math.Max(partCount, part);
             if (SymbolField(fields, 4).Trim().Length == 0 || SymbolField(fields, 5).Trim().Length == 0)
                 continue;
-            if (part < 0)
-                throw new CommandUnavailable("The symbol pin part could not be parsed");
 
             var electrical = SymbolField(fields, 2).Trim() switch
             {
@@ -477,7 +562,8 @@ internal sealed partial class EditorCommands
                 "eElectricPower" => EDP.TPinElectrical.eElectricPower,
                 _ => EDP.TPinElectrical.eElectricPassive
             };
-            var orientation = SymbolField(fields, 3).Trim() switch
+            string orientationText = SymbolField(fields, 3).Trim();
+            var orientation = orientationText switch
             {
                 "eRotate90" => TRotationBy90.eRotate90,
                 "eRotate180" => TRotationBy90.eRotate180,
@@ -487,29 +573,29 @@ internal sealed partial class EditorCommands
             string length = SymbolField(fields, 7).Trim();
             pins.Add(new SymbolPinSpec(fields[0].Trim(), SymbolField(fields, 1), electrical, orientation,
                 ReadSymbolPoint(fields, 4), part, length.Length == 0 ? null : ReadSymbolCoord(length),
-                SymbolOptionalVisibility(SymbolField(fields, 8)), SymbolOptionalVisibility(SymbolField(fields, 9))));
+                SymbolOptionalVisibility(SymbolField(fields, 8)), SymbolOptionalVisibility(SymbolField(fields, 9)),
+                orientationText is "eRotate0" or "eRotate180"));
         }
 
         // Native creation emits the explicit Manufacturer before other override records.
         if (manufacturer.Length != 0)
         {
-            parameters.Remove("Manufacturer");
-            parameters = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase) { ["Manufacturer"] = manufacturer }
-                .Concat(parameters).ToDictionary(item => item.Key, item => item.Value, StringComparer.OrdinalIgnoreCase);
+            parameters.RemoveAll(item => item.Name.Equals("Manufacturer", StringComparison.OrdinalIgnoreCase));
+            parameters.Insert(0, ("Manufacturer", manufacturer));
         }
 
-        foreach (string record in graphicRecords)
-        {
-            if (record.Trim().Length == 0)
-                continue;
-            var graphic = ReadSymbolGraphic(record.Trim().Split('|'));
-            partCount = Math.Max(partCount, graphic.Part);
-            graphics.Add(graphic);
-        }
-        if (partCount is < 1 or > 255)
-            throw new CommandUnavailable("The symbol part count is outside the managed editor range");
+        var graphics = ReadSymbolGraphics(graphicRecords, ref partCount);
         return new SymbolCreateSpec(name, description, designator, comment, partCount,
-            pins, graphics, graphicRecords.Count, parameters, pinDescriptions);
+            pins, graphics, graphicRecords.Count, parameters, pinDescriptions, ReadSymbolFootprint(pinRecords));
+
+        void SetParameter(string parameterName, string value)
+        {
+            int index = parameters.FindIndex(item => item.Name.Equals(parameterName, StringComparison.OrdinalIgnoreCase));
+            if (index < 0)
+                parameters.Add((parameterName, value));
+            else
+                parameters[index] = (parameterName, value);
+        }
     }
 
     private static void SetSymbolPair(Dictionary<string, string> pairs, string value)
@@ -523,26 +609,31 @@ internal sealed partial class EditorCommands
 
     private static int SymbolInteger(string value, int fallback)
     {
-        if (value.Trim().Length == 0)
+        ReadOnlySpan<char> text = value.AsSpan().Trim();
+        if (text.IsEmpty)
             return fallback;
-        if (int.TryParse(value, NumberStyles.Integer, CultureInfo.InvariantCulture, out int result))
+        if (int.TryParse(text, NumberStyles.Integer, CultureInfo.InvariantCulture, out int result))
             return result;
-        throw new CommandUnavailable("An integer field in the symbol specification could not be parsed");
+        bool negative = text[0] == '-';
+        var digits = text[0] is '+' or '-' ? text[1..] : text;
+        int prefix = digits.StartsWith("$") ? 1 : digits.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? 2 : 0;
+        if (prefix != 0 && uint.TryParse(digits[prefix..], NumberStyles.AllowHexSpecifier,
+                CultureInfo.InvariantCulture, out uint hexadecimal))
+            return negative ? unchecked(-(int)hexadecimal) : unchecked((int)hexadecimal);
+        throw new SymbolRecordException($"EConvertError\r\n'{text}' is not a valid integer value");
     }
 
     private static double ReadSymbolNumber(string value)
     {
-        if (double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double number) &&
-            double.IsFinite(number))
+        if ((double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double number) ||
+             double.TryParse(value, NumberStyles.Float, CultureInfo.CurrentCulture, out number)) && double.IsFinite(number))
             return number;
-        throw new CommandUnavailable("A numeric field in the symbol specification could not be parsed");
+        throw new SymbolRecordException($"EConvertError\r\n'{value.Trim()}' is not a valid floating point value");
     }
 
     private static int ReadSymbolCoord(string value)
     {
         double mils = ReadSymbolNumber(value);
-        if (mils is < -210_000 or > 210_000)
-            throw new CommandUnavailable("A symbol coordinate is outside the managed editor range");
         return EDP.Utils.MilsToCoord(mils);
     }
 
@@ -556,62 +647,14 @@ internal sealed partial class EditorCommands
         _ => false
     };
 
-    private static SymbolGraphicSpec ReadSymbolGraphic(string[] fields)
-    {
-        string type = fields[0].Trim().ToLowerInvariant();
-        int part = SymbolInteger(SymbolField(fields, 1), 1);
-        if (part is < 0 or > 255)
-            throw new CommandUnavailable("A symbol graphic part is outside the managed editor range");
-        if (type == "label")
-            return new SymbolGraphicSpec(TObjectId.eLabel, part, TSize.eSmall, false,
-                [ReadSymbolPoint(fields, 2)], Text: SymbolField(fields, 4));
-        int width = SymbolInteger(SymbolField(fields, 2), 1);
-        if (width is < 0 or > 3)
-            throw new CommandUnavailable("A symbol line width is outside the managed editor range");
-        bool solid = SymbolField(fields, 3).Trim() == "1";
-        var size = (TSize)width;
-        switch (type)
-        {
-            case "line":
-                return new SymbolGraphicSpec(TObjectId.eLine, part, size, false,
-                    [ReadSymbolPoint(fields, 3), ReadSymbolPoint(fields, 5)]);
-            case "rectangle":
-                return new SymbolGraphicSpec(TObjectId.eRectangle, part, size, solid,
-                    [ReadSymbolPoint(fields, 4), ReadSymbolPoint(fields, 6)]);
-            case "polyline" or "polygon":
-                var points = new List<DXP.Point>();
-                int index = type == "polygon" ? 4 : 3;
-                while (SymbolField(fields, index).Trim().Length != 0 &&
-                       SymbolField(fields, index + 1).Trim().Length != 0)
-                {
-                    points.Add(ReadSymbolPoint(fields, index));
-                    index += 2;
-                }
-                return new SymbolGraphicSpec(type == "polygon" ? TObjectId.ePolygon : TObjectId.ePolyline,
-                    part, size, solid, points.ToArray());
-            case "arc":
-                return new SymbolGraphicSpec(TObjectId.eArc, part, size, false,
-                    [ReadSymbolPoint(fields, 3)], ReadSymbolCoord(SymbolField(fields, 5)),
-                    StartAngle: ReadSymbolNumber(SymbolField(fields, 6)), EndAngle: ReadSymbolNumber(SymbolField(fields, 7)));
-            case "elliptical_arc":
-                return new SymbolGraphicSpec(TObjectId.eEllipticalArc, part, size, false,
-                    [ReadSymbolPoint(fields, 3)], ReadSymbolCoord(SymbolField(fields, 5)),
-                    ReadSymbolCoord(SymbolField(fields, 6)), ReadSymbolNumber(SymbolField(fields, 7)),
-                    ReadSymbolNumber(SymbolField(fields, 8)));
-            case "ellipse":
-                return new SymbolGraphicSpec(TObjectId.eEllipse, part, size, solid,
-                    [ReadSymbolPoint(fields, 4)], ReadSymbolCoord(SymbolField(fields, 6)),
-                    ReadSymbolCoord(SymbolField(fields, 7)));
-            default:
-                throw new CommandUnavailable($"The symbol graphic type '{type}' uses the DelphiScript bridge");
-        }
-    }
-
-    private void CreateSymbolInLibrary(ISch_Lib library, IServerDocument document, SymbolCreateSpec spec)
+    private void CreateSymbolInLibrary(ISch_Lib library, IServerDocument document, SymbolCreateSpec spec,
+        ReferenceRules? referenceRules = null)
     {
         var server = SCH.GlobalVars.SchServer;
         var process = client.GetProcessControl();
         var robot = server.GetState_RobotManager();
+        var reference = referenceRules is null ? null : library.GetState_Current_SchComponent();
+        var replaced = FindSymbolForCreationReplacement(library, spec.Name, referenceRules is not null);
         var component = (ISch_Component)NewSymbolObject(server, TObjectId.eSchComponent);
         bool publicationAttempted = false;
         try
@@ -621,61 +664,17 @@ internal sealed partial class EditorCommands
             component.SetState_PartCountNoPart0(spec.Parts);
             component.SetState_LibReference(spec.Name);
             component.SetState_ComponentDescription(spec.Description);
-            if (spec.Comment.Length != 0)
-                component.GetState_SchComment()?.SetState_Text(spec.Comment);
-            var designator = component.GetState_SchDesignator();
-            designator.SetState_Text(spec.Designator);
-
-            const int standardMargin = 1_000_000; // 100 mil in native units.
-            for (int part = 1; part <= spec.Parts; part++)
-            {
-                var pins = spec.Pins.Where(pin => pin.Part == part || pin.Part == 0).ToList();
-                int left = pins.Count == 0 ? 3_000_000 : pins.Min(pin => pin.Location.X);
-                int right = pins.Count == 0 ? 10_000_000 : pins.Max(pin => pin.Location.X);
-                int bottom = pins.Count == 0 ? -standardMargin : pins.Min(pin => pin.Location.Y) - standardMargin;
-                int top = pins.Count == 0 ? 11_000_000 : pins.Max(pin => pin.Location.Y) + standardMargin;
-                if (spec.ExplicitGraphicsCount == 0 && pins.Count != 0)
-                    AddSymbolGraphic(server, component, new SymbolGraphicSpec(TObjectId.eRectangle, part,
-                        TSize.eSmall, true, [new DXP.Point { X = left, Y = bottom }, new DXP.Point { X = right, Y = top }]));
-                if (part == 1)
-                    designator.SetState_Location(new DXP.Point { X = left, Y = top });
-            }
-
-            foreach (var graphic in spec.Graphics)
-                AddSymbolGraphic(server, component, graphic);
-            foreach (var input in spec.Pins)
-            {
-                AddSymbolPrimitive<ISch_Pin>(server, component, TObjectId.ePin, pin =>
-                {
-                    pin.SetState_Designator(input.Number);
-                    pin.SetState_Name(input.Name);
-                    pin.SetState_Electrical(input.Electrical);
-                    pin.SetState_Orientation(input.Orientation);
-                    pin.SetState_Location(input.Location);
-                    if (spec.PinDescriptions.TryGetValue(input.Number, out string? description))
-                        pin.SetState_Description(description);
-                    if (input.Length.HasValue)
-                        pin.SetState_PinLength(input.Length.Value);
-                    if (input.ShowName.HasValue)
-                        pin.SetState_ShowName(input.ShowName.Value);
-                    if (input.ShowDesignator.HasValue)
-                        pin.SetState_ShowDesignator(input.ShowDesignator.Value);
-                    pin.SetState_OwnerPartId(input.Part);
-                    pin.SetState_OwnerPartDisplayMode(0);
-                });
-            }
-            foreach (var (name, value) in spec.Parameters)
-            {
-                AddSymbolPrimitive<ISch_Parameter>(server, component, TObjectId.eParameter, parameter =>
-                {
-                    parameter.SetState_Name(name);
-                    parameter.SetState_Text(value);
-                });
-            }
+            if (referenceRules is not null)
+                DrawReferenceSymbol(server, reference, component, spec, referenceRules);
+            else
+                DrawExplicitSymbol(server, component, spec);
+            AddSymbolFootprint(component, spec.Footprint);
 
             process.PreProcess(library, "");
             try
             {
+                if (replaced is not null)
+                    library.RemoveSchComponent(replaced);
                 publicationAttempted = true;
                 library.AddSchComponent(component);
                 robot.SendMessage(library, SCHConstant.BroadCast, SCHConstant.SCHMPrimitiveRegistration, component);
@@ -697,6 +696,62 @@ internal sealed partial class EditorCommands
                 server.DestroySchObject(ref objectToDestroy);
             }
         }
+    }
+
+    private static void DrawExplicitSymbol(ISch_ServerInterface server, ISch_Component component, SymbolCreateSpec spec)
+    {
+        if (spec.Comment.Length != 0)
+            component.GetState_SchComment()?.SetState_Text(spec.Comment);
+        var designator = component.GetState_SchDesignator();
+        designator.SetState_Text(spec.Designator);
+
+        const int standardMargin = 1_000_000; // 100 mil in native units.
+        for (int part = 1; part <= spec.Parts; part++)
+        {
+            var pins = spec.Pins.Where(pin => pin.Part == part || pin.Part == 0).ToList();
+            int left = pins.Count == 0 ? 3_000_000 : pins.Min(pin => pin.Location.X);
+            int right = pins.Count == 0 ? 10_000_000 : pins.Max(pin => pin.Location.X);
+            int bottom = pins.Count == 0 ? -standardMargin : pins.Min(pin => pin.Location.Y) - standardMargin;
+            int top = pins.Count == 0 ? 11_000_000 : pins.Max(pin => pin.Location.Y) + standardMargin;
+            if (spec.ExplicitGraphicsCount == 0 && pins.Count != 0)
+                AddSymbolGraphic(server, component, new SymbolGraphicSpec(TObjectId.eRectangle, part,
+                    TSize.eSmall, true, [new DXP.Point { X = left, Y = bottom }, new DXP.Point { X = right, Y = top }]));
+            if (part == 1)
+                designator.SetState_Location(new DXP.Point { X = left, Y = top });
+        }
+
+        foreach (var graphic in spec.Graphics)
+            AddSymbolGraphic(server, component, graphic);
+        foreach (var input in spec.Pins)
+        {
+            AddSymbolPrimitive<ISch_Pin>(server, component, TObjectId.ePin, pin =>
+            {
+                pin.SetState_Designator(input.Number);
+                pin.SetState_Name(input.Name);
+                pin.SetState_Electrical(input.Electrical);
+                pin.SetState_Orientation(input.Orientation);
+                pin.SetState_Location(input.Location);
+                if (spec.PinDescriptions.TryGetValue(input.Number, out string? description))
+                    pin.SetState_Description(description);
+                if (input.Length.HasValue)
+                    pin.SetState_PinLength(input.Length.Value);
+                if (input.ShowName.HasValue)
+                    pin.SetState_ShowName(input.ShowName.Value);
+                if (input.ShowDesignator.HasValue)
+                    pin.SetState_ShowDesignator(input.ShowDesignator.Value);
+                pin.SetState_OwnerPartId(input.Part);
+                pin.SetState_OwnerPartDisplayMode(0);
+            });
+        }
+        foreach (var (name, value) in spec.Parameters)
+        {
+            AddSymbolPrimitive<ISch_Parameter>(server, component, TObjectId.eParameter, parameter =>
+            {
+                parameter.SetState_Name(name);
+                parameter.SetState_Text(value);
+            });
+        }
+
     }
 
     private static ISch_BasicContainer NewSymbolObject(ISch_ServerInterface server, TObjectId kind) =>
@@ -782,266 +837,6 @@ internal sealed partial class EditorCommands
             graphic.SetState_OwnerPartId(spec.Part);
             graphic.SetState_OwnerPartDisplayMode(0);
         });
-    }
-
-    private sealed record SymbolEdit(string Kind, string First, string Second = "", string Third = "",
-        bool Visible = false, DXP.Point? Position = null, TTextJustification? Justification = null,
-        string? FontName = null, int FontSize = 0, TIeeeSymbol Symbol = TIeeeSymbol.eNoSymbol);
-
-    private sealed record SymbolBatchEntry(string Name, SymbolCreateSpec? Create, List<SymbolEdit> Edits);
-
-    private object CreateSymbolsBatch(JsonElement parameters)
-    {
-        string specFile = StringParameter(parameters, "spec_file");
-        if (specFile.Length == 0)
-            return Error("No spec_file provided for create_symbols_batch");
-        if (!File.Exists(specFile))
-            return Error($"Spec file not found: {specFile}");
-
-        var (requestedLibrary, entries) = ReadSymbolBatch(specFile);
-        var library = FocusedSymbolLibrary();
-        var document = client.GetCurrentView()?.GetOwnerDocument();
-        string? path = library?.GetState_DocumentName();
-        if (library is null || !SameSymbolLibrary(document?.GetFileName(), path) ||
-            (requestedLibrary.Length != 0 && !SameSymbolLibrary(path, requestedLibrary)))
-            throw new CommandUnavailable("Batch creation requires the target library to be active in the managed bridge");
-
-        // Validate every create name before editing the library. Existing duplicate semantics stay with Pascal.
-        var names = Symbols(library).Select(symbol => symbol.GetState_LibReference())
-            .ToHashSet(StringComparer.OrdinalIgnoreCase);
-        foreach (var entry in entries)
-        {
-            if (entry.Create is not null && !names.Add(entry.Name))
-                throw new CommandUnavailable("Batch duplicate symbol handling uses the DelphiScript bridge");
-        }
-
-        int created = 0;
-        int edited = 0;
-        bool editsApplied = false;
-        var failed = new List<string>();
-        var problems = new List<string>();
-        foreach (var entry in entries)
-        {
-            if (entry.Create is not null)
-            {
-                CreateSymbolInLibrary(library, document!, entry.Create);
-                created++;
-                if (entry.Edits.Count == 0)
-                    continue;
-            }
-            var component = Symbols(library).FirstOrDefault(symbol =>
-                string.Equals(symbol.GetState_LibReference(), entry.Name, StringComparison.OrdinalIgnoreCase));
-            if (component is null)
-            {
-                if (entry.Create is not null)
-                    problems.Add($"{entry.Name}: created, but not found again to set its properties");
-                else
-                {
-                    failed.Add(entry.Name);
-                    problems.Add($"{entry.Name}: not in the focused schematic library (EDITSYMBOL never creates a symbol)");
-                }
-                continue;
-            }
-            if (entry.Create is null)
-                edited++;
-            if (entry.Edits.Count != 0)
-            {
-                ApplySymbolEditRecords(library, component, entry.Edits, problems);
-                editsApplied = true;
-            }
-        }
-        if (edited != 0)
-            document!.SetModified(true);
-        if (editsApplied && !RestoreSymbolEditorPicture(library))
-        {
-            string name = library.GetState_Current_SchComponent()?.GetState_LibReference() ?? "";
-            problems.Add($"{name}: the library has no other symbol to switch to, so the editor may not draw its " +
-                "new parameters until the library is reopened");
-        }
-        return Success(new { created, edited, failed, problems });
-    }
-
-    private static (string Library, List<SymbolBatchEntry> Entries) ReadSymbolBatch(string path)
-    {
-        byte[] bytes = File.ReadAllBytes(path);
-        bool utf8Bom = bytes.AsSpan().StartsWith(Encoding.UTF8.Preamble);
-        if (!utf8Bom && bytes.Any(value => value >= 128))
-            throw new CommandUnavailable("Non-ASCII symbol batches require a UTF-8 BOM in the managed bridge");
-        string text;
-        try
-        {
-            text = new UTF8Encoding(false, true).GetString(bytes.AsSpan(utf8Bom ? Encoding.UTF8.Preamble.Length : 0));
-        }
-        catch (DecoderFallbackException)
-        {
-            throw new CommandUnavailable("The symbol batch is not valid UTF-8");
-        }
-
-        string library = "";
-        string name = "";
-        string description = "";
-        int parts = 1;
-        bool creating = false;
-        List<string> pins = [];
-        List<string> graphics = [];
-        List<SymbolEdit> edits = [];
-        List<SymbolBatchEntry> entries = [];
-        using var reader = new StringReader(text);
-        while (reader.ReadLine() is { } line)
-        {
-            string[] fields = line.Split('|');
-            string kind = fields[0].Trim().ToUpperInvariant();
-            switch (kind)
-            {
-                case "LIBRARY":
-                    if (library.Length != 0 || name.Length != 0 || entries.Count != 0)
-                        throw new CommandUnavailable("A managed symbol batch can target one library");
-                    library = SymbolField(fields, 1).Trim();
-                    if (library.Length == 0)
-                        throw new CommandUnavailable("A symbol batch library path is required");
-                    break;
-                case "SYMBOL" or "EDITSYMBOL":
-                    Flush();
-                    creating = kind == "SYMBOL";
-                    name = SymbolField(fields, 1).Trim();
-                    if (name.Length == 0)
-                        throw new CommandUnavailable("A name is required for each managed symbol batch entry");
-                    description = creating ? SymbolField(fields, 2) : "";
-                    parts = creating ? SymbolInteger(SymbolField(fields, 3), 1) : 1;
-                    break;
-                case "PIN" or "GRAPHIC":
-                    if (!creating || name.Length == 0 || line.Length < kind.Length + 1)
-                        throw new CommandUnavailable("Pins and graphics must follow a symbol create entry");
-                    (kind == "PIN" ? pins : graphics).Add(line[(kind.Length + 1)..]);
-                    break;
-                case "COMMENT" or "DESCRIPTION" or "SYMPARAM" or "PINDESC" or "PINPARAM" or "PINSYMBOL" or "PINFUNC":
-                    if (name.Length == 0)
-                        throw new CommandUnavailable("Symbol edit records must follow a named entry");
-                    edits.Add(ReadSymbolEdit(kind, fields));
-                    break;
-                case "":
-                    break;
-                default:
-                    throw new CommandUnavailable($"The symbol batch record '{kind}' uses the DelphiScript bridge");
-            }
-        }
-        Flush();
-        return (library, entries);
-
-        void Flush()
-        {
-            if (name.Length == 0)
-                return;
-            SymbolCreateSpec? spec = null;
-            if (creating)
-            {
-                if (description.Length != 0)
-                    pins.Add("Description=" + description);
-                spec = ParseExplicitSymbol(name, "New Component", parts, pins, graphics);
-            }
-            entries.Add(new SymbolBatchEntry(name, spec, edits));
-            pins = [];
-            graphics = [];
-            edits = [];
-        }
-    }
-
-    private static SymbolEdit ReadSymbolEdit(string kind, string[] fields)
-    {
-        string first = SymbolField(fields, 1);
-        string second = SymbolField(fields, 2);
-        string third = SymbolField(fields, 3);
-        if (kind == "COMMENT")
-            return new SymbolEdit(kind, first, Visible: second.Trim() == "1");
-        if (kind == "DESCRIPTION")
-            return new SymbolEdit(kind, first);
-        if (kind == "PINSYMBOL")
-        {
-            string edge = second.Trim().ToLowerInvariant();
-            if (edge is not ("inside" or "inside_edge" or "outside_edge" or "outside"))
-                throw new CommandUnavailable("An unknown symbol pin edge uses the DelphiScript bridge");
-            string name = third.Trim();
-            var symbol = TIeeeSymbol.eNoSymbol;
-            if (!name.Equals("none", StringComparison.OrdinalIgnoreCase) &&
-                (!Enum.TryParse($"e{name}", true, out symbol) || (int)symbol is < 0 or > 34))
-                throw new CommandUnavailable("An unknown IEEE symbol name uses the DelphiScript bridge");
-            return new SymbolEdit(kind, first.Trim(), edge, Symbol: symbol);
-        }
-        if (kind != "SYMPARAM")
-            return new SymbolEdit(kind, first.Trim(), second, third);
-
-        DXP.Point? position = SymbolField(fields, 4).Trim().Length == 0 ? null : ReadSymbolPoint(fields, 4);
-        TTextJustification? justification = null;
-        string justify = SymbolField(fields, 6).Trim();
-        if (justify.Length != 0)
-        {
-            int index = Array.FindIndex(TextJustifications, value =>
-                string.Equals(value, justify, StringComparison.OrdinalIgnoreCase));
-            if (index < 0)
-                throw new CommandUnavailable("Unknown symbol text justification uses the DelphiScript bridge");
-            justification = (TTextJustification)index;
-        }
-        string spec = SymbolField(fields, 7).Trim();
-        string? font = null;
-        int size = 0;
-        if (spec.Length != 0)
-        {
-            int separator = spec.LastIndexOf(':');
-            if (separator <= 0)
-                throw new CommandUnavailable("An invalid symbol font specification uses the DelphiScript bridge");
-            font = spec[..separator].Trim();
-            string sizeText = spec[(separator + 1)..].Trim();
-            if (font.Length == 0 || sizeText.Length is < 1 or > 3 ||
-                !sizeText.All(char.IsAsciiDigit) || !int.TryParse(sizeText, out size) || size < 1)
-                throw new CommandUnavailable("An invalid symbol font specification uses the DelphiScript bridge");
-        }
-        return new SymbolEdit(kind, first.Trim(), second, Visible: third.Trim() == "1",
-            Position: position, Justification: justification, FontName: font, FontSize: size);
-    }
-
-    private void ApplySymbolEditRecords(ISch_Lib library, ISch_Component component, List<SymbolEdit> edits,
-        List<string> problems)
-    {
-        var server = SCH.GlobalVars.SchServer;
-        var process = client.GetProcessControl();
-        var robot = server.GetState_RobotManager();
-        bool needCorner = edits.Any(edit => edit.Kind == "SYMPARAM" && edit.Position is null);
-        DXP.Point corner = needCorner ? SymbolBodyCorner(component) : new DXP.Point();
-        var pins = edits.Any(edit => edit.Kind.StartsWith("PIN", StringComparison.Ordinal))
-            ? SchematicObjects(component, TObjectId.ePin).Cast<ISch_Pin>()
-                .ToLookup(pin => pin.GetState_Designator(), StringComparer.Ordinal)
-            : null;
-        int placed = 0;
-        process.PreProcess(library, "");
-        try
-        {
-            foreach (var edit in edits)
-            {
-                switch (edit.Kind)
-                {
-                    case "COMMENT":
-                        SetManagedSymbolComment(library, component, robot, edit);
-                        break;
-                    case "DESCRIPTION":
-                        ChangeSymbolItem(robot, component, () => component.SetState_ComponentDescription(edit.First));
-                        break;
-                    case "SYMPARAM":
-                        if (edit.Position is null && edit.Visible)
-                            placed++;
-                        var position = edit.Position ?? new DXP.Point { X = corner.X, Y = corner.Y - 1_000_000 * placed };
-                        ApplySymbolParameter(server, robot, component, edit, position);
-                        break;
-                    default:
-                        ApplySymbolPinEdit(server, robot, component, edit, pins![edit.First], problems);
-                        break;
-                }
-            }
-        }
-        finally
-        {
-            process.PostProcess(library, "");
-        }
-        library.GraphicallyInvalidate();
     }
 
     private static bool SameSchematicObject(ISch_BasicContainer first, ISch_BasicContainer second) =>

@@ -1051,6 +1051,12 @@ class AltiumBridge:
             except OSError:
                 remembered = ""
             params = {**params, "remembered_board_path": remembered}
+        if managed_command in ("create_schematic_symbol", "create_symbols_batch"):
+            try:
+                remembered_project = read_altium_text(EXCHANGE_DIR / "last_project.txt").partition("\n")[0].strip()
+            except OSError:
+                remembered_project = ""
+            params = {**params, "remembered_project_path": remembered_project}
         if managed_command == "export_silkscreen_data":
             output = EXCHANGE_DIR / f"silk_data-{request_id}.txt"
             params = {**params, "silkscreen_output_file": str(output)}
@@ -1069,6 +1075,16 @@ class AltiumBridge:
                         return None
 
                 options = {"heartbeat": heartbeat, "max_timeout": RESPONSE_TIMEOUT_MAX}
+        if managed_command == "create_symbols_batch":
+            progress = EXCHANGE_DIR / f"symbol-progress-{request_id}.txt"
+
+            def symbol_progress():
+                try:
+                    return progress.stat().st_mtime_ns
+                except OSError:
+                    return None
+
+            options = {"heartbeat": symbol_progress, "max_timeout": RESPONSE_TIMEOUT_MAX}
         try:
             reply = await self._managed.execute(
                 endpoint, request_id, managed_command, params, timeout, lambda: self._pending.write(receipt), **options,

@@ -59,13 +59,18 @@ internal sealed partial class EditorCommands(IClient client, Dictionary<string, 
         projectPath = null;
         var workspace = client.GetDXPWorkspace();
         var project = workspace?.DM_FocusedProject();
-        if (project is null && workspace?.DM_ProjectCount() > 0)
+        bool symbolCreation = command is "create_schematic_symbol" or "create_symbols_batch";
+        if (symbolCreation && (project is null || IsScriptProjectPath(project.DM_ProjectFullPath())))
+        {
+            RestoreSymbolDesignProject(StringParameter(parameters, "remembered_project_path"), markNativeStarted);
+            project = workspace?.DM_FocusedProject();
+        }
+        if (!symbolCreation && project is null && workspace?.DM_ProjectCount() > 0)
             throw new CommandUnavailable("Let the DelphiScript bridge restore the previous design project");
         string? focusedProject = project?.DM_ProjectFullPath();
-        if (Path.GetExtension(focusedProject)?.Equals(".PrjScr",
-                StringComparison.OrdinalIgnoreCase) == true)
+        if (!symbolCreation && IsScriptProjectPath(focusedProject))
             throw new CommandUnavailable("The selected project is a script project");
-        if (!string.IsNullOrEmpty(focusedProject))
+        if (!string.IsNullOrEmpty(focusedProject) && !IsScriptProjectPath(focusedProject))
             projectPath = focusedProject;
 
         return command switch
@@ -78,10 +83,10 @@ internal sealed partial class EditorCommands(IClient client, Dictionary<string, 
             "get_symbol_primitives" => ReadSymbolPrimitives(parameters),
             "get_component_pins" => PcbComponentPins(parameters),
             "place_components" => PlacePcbComponents(parameters, markNativeStarted),
-            "create_schematic_symbol" => CreateSchematicSymbol(parameters),
+            "create_schematic_symbol" => CreateSchematicSymbol(parameters, markNativeStarted),
             "get_net_connections" => ReadPlacementNets(parameters),
             "check_placement" => CheckPcbPlacement(parameters),
-            "create_symbols_batch" => CreateSymbolsBatch(parameters),
+            "create_symbols_batch" => CreateSymbolsBatch(parameters, requestId, markNativeStarted),
             "get_unrouted_connections" => ReadUnroutedConnections(parameters),
             "net_rules" => ReadNetRules(parameters),
             "place_copper" => PlaceCopper(parameters),

@@ -1317,15 +1317,10 @@ end;
 
 // Designator placements arrive as pipe-delimited strings
 // ('Designator|CX|CY|Rotation|Height|StrokeWidth|Visible')
-// Same board file? Paths arrive with forward slashes and without commas (the
-// request parser strips them)
+// Match the full board identity, including any commas within its path.
 function SameBoardFile(PathA: String; PathB: String): Boolean;
-var
-    A, B: String;
 begin
-    A := LowerCase(RemoveChar(StringReplace(PathA, '/', '\', REPLACEALL), ','));
-    B := LowerCase(RemoveChar(StringReplace(PathB, '/', '\', REPLACEALL), ','));
-    Result := (A = B);
+    Result := NormalizedPath(PathA) = NormalizedPath(PathB);
 end;
 
 function ExecutePlaceDesignators(RequestData: TStringList): String;
@@ -1336,7 +1331,7 @@ var
 begin
     // The placements were computed for one board: refuse to move anything on
     // another one (focus can change between the snapshot and this call)
-    Expected := RequestParam('board', '');
+    Expected := RequestText(RequestData, 'board', '');
     Board := GetBoardSafe(0);
     if (Expected <> '') and (Board <> nil) then
         if not SameBoardFile(Board.FileName, Expected) then
@@ -1365,7 +1360,7 @@ var
     Expected: String;
     Board: IPCB_Board;
 begin
-    Expected := RequestParam('board', '');
+    Expected := RequestText(RequestData, 'board', '');
     Board := GetBoardSafe(0);
     if (Expected <> '') and (Board <> nil) then
         if not SameBoardFile(Board.FileName, Expected) then
@@ -1391,7 +1386,18 @@ end;
 function ExecuteCheckSilkscreen(RequestData: TStringList): String;
 var
     DesignatorsList: TStringList;
+    Board: IPCB_Board;
+    Expected: String;
 begin
+    Expected := RequestText(RequestData, 'board', '');
+    Board := GetBoardSafe(0);
+    if (Expected <> '') and (Board <> nil) then
+        if not SameBoardFile(Board.FileName, Expected) then
+        begin
+            Result := 'ERROR: The focused PCB is ' + Board.FileName + ', not ' + Expected +
+                      ', the board these checks were computed for.';
+            Exit;
+        end;
     DesignatorsList := TStringList.Create;
     try
         ExtractRequestArray(RequestData, 'designators', DesignatorsList);

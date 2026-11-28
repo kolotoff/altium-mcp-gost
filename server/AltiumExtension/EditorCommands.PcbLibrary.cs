@@ -914,7 +914,7 @@ internal sealed partial class EditorCommands
                 var region = (IPCB_Region)item;
                 var contour = region.GetMainContour();
                 var vertices = new List<object>();
-                for (int index = 1; index <= contour.GetState_Count(); index++)
+                for (int index = 0; index < contour.GetState_Count(); index++)
                     vertices.Add(new { x = X(contour.GetState_PointX(index)), y = Y(contour.GetState_PointY(index)) });
                 return new { type = "region", layer, kind = (int)region.GetState_Kind(), vertices, hole_count = region.GetHoleCount() };
             case TObjectId.eViaObject:

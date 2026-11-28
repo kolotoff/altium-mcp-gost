@@ -1018,7 +1018,7 @@ internal sealed partial class EditorCommands
         return Path.IsPathFullyQualified(normalized) ? Path.GetFullPath(normalized) : normalized;
     }
 
-    private object FocusWorkspaceDocument(JsonElement parameters)
+    private object FocusWorkspaceDocument(JsonElement parameters, Action markNativeStarted)
     {
         string requested = StringParameter(parameters, "path").Trim();
         string closePath = StringParameter(parameters, "close_path").Trim();
@@ -1034,6 +1034,7 @@ internal sealed partial class EditorCommands
             var toClose = FindProjectEditor(closePath);
             if (toClose is not null && !toClose.GetModified())
             {
+                markNativeStarted();
                 client.CloseDocument(toClose);
                 if (FindProjectEditor(closePath) is not null)
                     return Error($"Could not close {closePath}", uncertain: true);
@@ -1050,6 +1051,7 @@ internal sealed partial class EditorCommands
                 if (matches.Length == 1)
                 {
                     string path = matches[0];
+                    markNativeStarted();
                     var openedDocument = client.OpenDocument(WorkspaceDocumentKind(path), path);
                     if (openedDocument is null || !ProjectPathsMatch(openedDocument.GetFileName(), path))
                         return Error($"Could not open {path}");
@@ -1065,6 +1067,7 @@ internal sealed partial class EditorCommands
             var selected = FindProjectEditor(matches[0]) ?? client.GetDocumentByPath(matches[0]);
             if (selected is null || !ProjectPathsMatch(selected.GetFileName(), matches[0]))
                 return Error($"Could not find the open document {matches[0]}");
+            markNativeStarted();
             client.ShowDocument(selected);
             var actual = client.GetCurrentView()?.GetOwnerDocument();
             if (actual is null || !ProjectPathsMatch(actual.GetFileName(), selected.GetFileName()))
@@ -1079,7 +1082,10 @@ internal sealed partial class EditorCommands
         {
             boardPath = focusedPath;
             if (designators.Count > 0)
+            {
+                markNativeStarted();
                 zoomed = ZoomWorkspaceBoard(focusedPath, designators);
+            }
         }
         return Success(new
         {
@@ -1094,7 +1100,7 @@ internal sealed partial class EditorCommands
         });
     }
 
-    private object ReloadWorkspaceDocument(JsonElement parameters)
+    private object ReloadWorkspaceDocument(JsonElement parameters, Action markNativeStarted)
     {
         string path = StringParameter(parameters, "path").Trim();
         bool discard = RoutingFlag(parameters, "discard_changes");
@@ -1112,6 +1118,7 @@ internal sealed partial class EditorCommands
             return Error($"{Path.GetFileName(exactPath)} has unsaved changes. Save it first, or pass discard_changes=true to drop them.");
         if (kind == "PCB")
             boardPath = exactPath;
+        markNativeStarted();
         if (!DiscardWorkspaceDocument(document))
             return Error($"Could not close {exactPath} for reload", uncertain: true);
         var reopened = client.OpenDocument(kind, exactPath);
@@ -1121,7 +1128,7 @@ internal sealed partial class EditorCommands
         return Success(new { success = true, path = reopened.GetFileName(), kind });
     }
 
-    private object SaveWorkspaceDocument()
+    private object SaveWorkspaceDocument(Action markNativeStarted)
     {
         const string process = "WorkspaceManager:SaveObject";
         var view = client.GetCurrentView();
@@ -1130,6 +1137,7 @@ internal sealed partial class EditorCommands
             return Error("No document is focused in Altium");
         if (SameProjectText(document.GetKind(), "PCB"))
             boardPath = document.GetFileName();
+        markNativeStarted();
         DXP.Utils.MessageRouterSendCommandToModule(process, "ObjectKind=Document|SaveMode=Standard", view);
         if (document.GetModified())
             return Error($"Altium still reports unsaved changes after saving {document.GetFileName()}", uncertain: true);
@@ -1324,7 +1332,7 @@ internal sealed partial class EditorCommands
         return bounds.Count;
     }
 
-    private object ReleaseOutJobEditor(JsonElement parameters)
+    private object ReleaseOutJobEditor(JsonElement parameters, Action markNativeStarted)
     {
         string path = StringParameter(parameters, "outjob_path").Trim();
         var editor = FindProjectEditor(path);
@@ -1333,15 +1341,17 @@ internal sealed partial class EditorCommands
         if (editor.GetModified())
             return Error("The OutJob has unsaved changes in Altium; save or close it there first");
         string name = editor.GetFileName();
+        markNativeStarted();
         client.CloseDocument(editor);
         if (FindProjectEditor(name) is not null)
             return Error($"Could not close the OutJob editor: {name}", uncertain: true);
         return Success(new { success = true, was_open = true, name });
     }
 
-    private object ReopenOutJobEditor(JsonElement parameters)
+    private object ReopenOutJobEditor(JsonElement parameters, Action markNativeStarted)
     {
         string path = StringParameter(parameters, "outjob_path").Trim();
+        markNativeStarted();
         var editor = client.OpenDocument("OUTPUTJOB", path);
         if (editor is null || !ProjectPathsMatch(editor.GetFileName(), path))
             return Error($"Altium could not open the edited OutJob: {path}");
@@ -1349,7 +1359,7 @@ internal sealed partial class EditorCommands
         return Success(new { success = true });
     }
 
-    private object AttachOutJobToProject(JsonElement parameters)
+    private object AttachOutJobToProject(JsonElement parameters, Action markNativeStarted)
     {
         string requested = StringParameter(parameters, "project_path");
         string outJobPath = StringParameter(parameters, "outjob_path").Trim();
@@ -1357,6 +1367,7 @@ internal sealed partial class EditorCommands
             !Path.IsPathFullyQualified(outJobPath) || !SameProjectText(Path.GetExtension(outJobPath), ".OutJob"))
             return Error("An exact .PrjPcb path and .OutJob path are required");
         var workspace = NativeProjectWorkspace();
+        markNativeStarted();
         var project = workspace.DM_OpenProject(requested, true);
         if (project is null || !ProjectPathsMatch(project.DM_ProjectFullPath(), requested))
             return Error($"Altium could not open the project {requested}");
@@ -1456,7 +1467,7 @@ internal sealed partial class EditorCommands
         return buffer.ToString();
     }
 
-    private object RunWorkspaceOutputJobs(JsonElement parameters)
+    private object RunWorkspaceOutputJobs(JsonElement parameters, Action markNativeStarted)
     {
         const string publish = "Publish";
         const string generatedFiles = "GeneratedFiles";
@@ -1488,6 +1499,7 @@ internal sealed partial class EditorCommands
             plans.Add(new(name, container.Type, relativePath));
         }
 
+        markNativeStarted();
         var editor = FindProjectEditor(path) ?? client.OpenDocument("OUTPUTJOB", path);
         if (editor is null || !ProjectPathsMatch(editor.GetFileName(), path))
             return Success(new { outjob_path = path, success = false, error = $"Could not open OutJob document: {path}" });

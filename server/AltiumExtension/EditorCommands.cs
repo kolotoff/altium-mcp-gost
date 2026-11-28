@@ -28,7 +28,12 @@ internal sealed partial class EditorCommands(IClient client)
          "move_selected_pads_and_touching_vias", "edit_schematic",
          "pcb_routing_snapshot", "pcb_routing_polygon", "pcb_routing_undo", "pcb_routing_repour", "create_footprints_batch",
          "rollback_editor_state", "rollback_close_editors", "rollback_reopen_editors", "search_library_symbol",
-         "get_library_symbol_reference", "get_library_symbol_primitive_font_dump"];
+         "get_library_symbol_reference", "get_library_symbol_primitive_font_dump",
+         "export_silkscreen_data", "place_designators", "edit_silk_graphics", "check_silkscreen", "auto_place_silkscreen",
+         "set_component_position", "move_components", "get_component_primitives", "get_routing_geometry",
+         "layout_duplicator", "layout_duplicator_apply", "layout_duplicator_repair_copied_nets", "geometry", "edit_pcb_objects",
+         "build_circuit", "create_polygon_pour", "create_cutout", "repour_polygons", "pour_report",
+         "copy_pcb_polygon_geometry", "copy_selected_fill_to_signal_layers", "add_tented_vias_around_keepout_contour"];
     internal IReadOnlyList<string> Mutations { get; } =
         ["place_components", "create_schematic_symbol", "create_symbols_batch", "get_unrouted_connections",
          "net_rules", "place_copper", "pcb_routing_batch", "pcb_routing_select", "pcb_routing_native_drc",
@@ -40,7 +45,11 @@ internal sealed partial class EditorCommands(IClient client)
          "rollback_close_editors", "rollback_reopen_editors", "search_library_symbol", "set_pcb_layer_visibility",
          "set_pcb_layer_names_by_id", "clear_pcb_route_tool_path_layer", "create_route_tracks", "create_vias", "edit_schematic",
          "create_net_class", "create_pcb_rule", "query_objects", "which_rule", "query_restore",
-         "move_selected_vias", "delete_selected_vias", "move_selected_pads_and_touching_vias"];
+         "move_selected_vias", "delete_selected_vias", "move_selected_pads_and_touching_vias",
+         "place_designators", "edit_silk_graphics", "auto_place_silkscreen", "set_component_position", "move_components",
+         "layout_duplicator", "layout_duplicator_apply", "layout_duplicator_repair_copied_nets", "geometry", "edit_pcb_objects",
+         "build_circuit", "create_polygon_pour", "create_cutout", "repour_polygons",
+         "copy_pcb_polygon_geometry", "copy_selected_fill_to_signal_layers", "add_tented_vias_around_keepout_contour"];
     internal IReadOnlyList<string> Watched { get; } = ["run_drc", "query_objects", "which_rule"];
     private string? boardPath;
     private string? projectPath;
@@ -69,7 +78,7 @@ internal sealed partial class EditorCommands(IClient client)
             "get_layout" => ReadLayout(parameters),
             "get_symbol_primitives" => ReadSymbolPrimitives(parameters),
             "get_component_pins" => PcbComponentPins(parameters),
-            "place_components" => PlacePcbComponents(parameters),
+            "place_components" => PlacePcbComponents(parameters, markNativeStarted),
             "create_schematic_symbol" => CreateSchematicSymbol(parameters),
             "get_net_connections" => ReadPlacementNets(parameters),
             "check_placement" => CheckPcbPlacement(parameters),
@@ -87,21 +96,22 @@ internal sealed partial class EditorCommands(IClient client)
             "get_eco_source" => ReadEcoSource(project, parameters),
             "get_eco_target" => ReadEcoTarget(parameters),
             "project_variant_maintenance" => ProjectVariantMaintenance(parameters),
-            "focus_document" => FocusWorkspaceDocument(parameters),
+            "focus_document" => FocusWorkspaceDocument(parameters, markNativeStarted),
             "take_view_screenshot" => PrepareViewCapture(parameters, markNativeStarted),
-            "reload_document" => ReloadWorkspaceDocument(parameters),
-            "save_current_document" => SaveWorkspaceDocument(),
-            "release_outjob" => ReleaseOutJobEditor(parameters),
-            "reopen_outjob" => ReopenOutJobEditor(parameters),
-            "add_to_project" => AttachOutJobToProject(parameters),
+            "reload_document" => ReloadWorkspaceDocument(parameters, markNativeStarted),
+            "save_current_document" => SaveWorkspaceDocument(markNativeStarted),
+            "release_outjob" => ReleaseOutJobEditor(parameters, markNativeStarted),
+            "reopen_outjob" => ReopenOutJobEditor(parameters, markNativeStarted),
+            "add_to_project" => AttachOutJobToProject(parameters, markNativeStarted),
             "get_output_job_containers" => ReadOutJobContainers(parameters),
             "run_drc" => RunWatchedDrc(parameters, markNativeStarted),
-            "run_output_jobs" => RunWorkspaceOutputJobs(parameters),
+            "run_output_jobs" => RunWorkspaceOutputJobs(parameters, markNativeStarted),
             "get_pcblib_footprints" => ReadPcbLibraryFootprintNames(),
             "get_pcblib_footprint_primitives" => ReadCompactPcbLibraryFootprint(parameters),
             "create_pcb_footprint" => CreatePcbLibraryFootprint(parameters),
             "set_pcb_library_pad_shapes" => SetPcbLibraryPadShapes(parameters),
-            "move_pcb_library_mechanical_layers" => MovePcbLibraryMechanicalLayers(parameters),
+            "move_pcb_library_mechanical_layers" => TryExtendedPcbLibraryMaintenance(parameters, markNativeStarted)
+                ?? MovePcbLibraryMechanicalLayers(parameters),
             "get_footprint_primitives" => ReadDetailedPcbLibraryFootprints(parameters),
             "get_all_nets" => ReadAllPcbNets(),
             "create_net_class" => CreatePcbNetClass(parameters, markNativeStarted),
@@ -122,7 +132,7 @@ internal sealed partial class EditorCommands(IClient client)
             "move_selected_vias" => MoveSelectedVias(parameters, markNativeStarted),
             "delete_selected_vias" => DeleteSelectedVias(parameters, markNativeStarted),
             "move_selected_pads_and_touching_vias" => MoveSelectedPadsAndTouchingVias(parameters, markNativeStarted),
-            "edit_schematic" => EditManagedSchematic(parameters),
+            "edit_schematic" => EditManagedSchematic(parameters, markNativeStarted),
             "pcb_routing_polygon" => EditGuardedPolygon(parameters, requestId),
             "pcb_routing_snapshot" => CaptureRoutingSnapshot(parameters, requestId),
             "pcb_routing_undo" => UndoGuardedRouting(parameters, requestId),
@@ -134,6 +144,28 @@ internal sealed partial class EditorCommands(IClient client)
             "search_library_symbol" => SearchSchematicLibrarySymbol(parameters),
             "get_library_symbol_reference" => ReadSchematicLibraryReference(),
             "get_library_symbol_primitive_font_dump" => ReadSchematicLibraryFontDump(),
+            "export_silkscreen_data" => ExportSilkscreen(parameters, requestId, markNativeStarted),
+            "place_designators" => PlaceSilkDesignators(parameters, markNativeStarted),
+            "edit_silk_graphics" => EditSilkGraphics(parameters, markNativeStarted),
+            "check_silkscreen" => CheckSilkscreen(parameters, markNativeStarted),
+            "auto_place_silkscreen" => AutoPlaceSilkscreen(parameters, markNativeStarted),
+            "set_component_position" => SetPcbComponentPosition(parameters, markNativeStarted),
+            "move_components" => MovePcbComponents(parameters, markNativeStarted),
+            "get_component_primitives" => ReadPcbComponentPrimitives(parameters, markNativeStarted),
+            "get_routing_geometry" => ReadDirectRoutingGeometry(parameters, markNativeStarted),
+            "layout_duplicator" => SelectLayoutDuplication(parameters, markNativeStarted),
+            "layout_duplicator_apply" => ApplyLayoutDuplication(parameters, markNativeStarted, repairOnly: false),
+            "layout_duplicator_repair_copied_nets" => ApplyLayoutDuplication(parameters, markNativeStarted, repairOnly: true),
+            "geometry" => DirectPcbGeometry(parameters, markNativeStarted),
+            "edit_pcb_objects" => EditDirectPcbObjects(parameters, markNativeStarted),
+            "build_circuit" => BuildManagedCircuit(parameters, markNativeStarted),
+            "create_polygon_pour" => CreateDirectPcbPolygon(parameters, markNativeStarted),
+            "create_cutout" => CreateDirectPcbCutout(parameters, markNativeStarted),
+            "repour_polygons" => RepourDirectPcbPolygons(parameters, markNativeStarted),
+            "pour_report" => ReportDirectPcbPours(parameters, markNativeStarted),
+            "copy_pcb_polygon_geometry" => CopyDirectPcbPolygonGeometry(parameters, markNativeStarted),
+            "copy_selected_fill_to_signal_layers" => CopyDirectSelectedFill(parameters, markNativeStarted),
+            "add_tented_vias_around_keepout_contour" => AddDirectTentedContourVias(parameters, markNativeStarted),
             _ => throw new CommandUnavailable("The command is unavailable in the managed bridge")
         };
     }
@@ -380,6 +412,7 @@ internal sealed partial class EditorCommands(IClient client)
         return SCH.GlobalVars.SchServer?.GetSchDocumentByPath(path);
     }
 
+    // Native ObjectID identifies mixed iterator rows. A COM proxy can accept an incompatible CLR cast.
     private static IEnumerable<IPCB_Primitive> BoardObjects(IPCB_Board board, params PCB.TObjectId[] ids)
     {
         var iterator = board.BoardIterator_Create();

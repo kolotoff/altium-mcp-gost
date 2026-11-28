@@ -138,6 +138,44 @@ begin
     result := ExpandFileName(StringReplace(Path, '/', '\', REPLACEALL));
 end;
 
+// Compare editor paths without making the calling code open another copy.
+function NormalizedPath(Path: String): String;
+var
+    Lead : String;
+begin
+    Result := LowerCase(StringReplace(Trim(Path), '/', '\', REPLACEALL));
+    Lead := '';
+    if (Copy(Result, 1, 2) = '\\') then
+    begin
+        Lead := '\\';
+        Result := Copy(Result, 3, Length(Result));
+    end;
+    while (Pos('\\', Result) > 0) do
+        Result := StringReplace(Result, '\\', '\', REPLACEALL);
+    Result := Lead + Result;
+end;
+
+function FindOpenDocument(Path: String): IServerDocument;
+var
+    i, j   : Integer;
+    Module : IServerModule;
+    Want   : String;
+begin
+    Result := nil;
+    Want := NormalizedPath(Path);
+    for i := 0 to Client.Count - 1 do
+    begin
+        Module := Client.ServerModule[i];
+        if (Module <> nil) then
+            for j := 0 to Module.DocumentCount - 1 do
+                if (NormalizedPath(Module.Documents[j].FileName) = Want) then
+                begin
+                    Result := Module.Documents[j];
+                    Exit;
+                end;
+    end;
+end;
+
 function IsAbsolutePath(Path: String): Boolean;
 var
     P: String;
@@ -407,7 +445,8 @@ var
     Board : IPCB_Board;
 begin
     Result := '';
-    Doc := Client.GetDocumentByPath(Path);
+    Path := NormalizePath(Path);
+    Doc := FindOpenDocument(Path);
     if Doc = nil then
     begin
         if not FileExists(Path) then
@@ -1386,49 +1425,6 @@ begin
                 Exit;
             end;
         end;
-    end;
-end;
-
-// A file path in one canonical spelling for comparisons: lower case,
-// backslashes, and doubled separators collapsed (a leading \\ of a UNC path
-// is kept)
-function NormalizedPath(Path: String): String;
-var
-    Lead : String;
-begin
-    Result := LowerCase(StringReplace(Trim(Path), '/', '\', REPLACEALL));
-    Lead := '';
-    if (Copy(Result, 1, 2) = '\\') then
-    begin
-        Lead := '\\';
-        Result := Copy(Result, 3, Length(Result));
-    end;
-    while (Pos('\\', Result) > 0) do
-        Result := StringReplace(Result, '\\', '\', REPLACEALL);
-    Result := Lead + Result;
-end;
-
-// The open document for a file, or nil. Paths are compared case-
-// insensitively with separators normalised: Client.IsDocumentOpen misses a
-// path spelled differently, and the file would be opened a second time.
-function FindOpenDocument(Path: String): IServerDocument;
-var
-    i, j   : Integer;
-    Module : IServerModule;
-    Want   : String;
-begin
-    Result := nil;
-    Want := NormalizedPath(Path);
-    for i := 0 to Client.Count - 1 do
-    begin
-        Module := Client.ServerModule[i];
-        if (Module <> nil) then
-            for j := 0 to Module.DocumentCount - 1 do
-                if (NormalizedPath(Module.Documents[j].FileName) = Want) then
-                begin
-                    Result := Module.Documents[j];
-                    Exit;
-                end;
     end;
 end;
 

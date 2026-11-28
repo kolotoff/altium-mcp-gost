@@ -14295,6 +14295,7 @@ begin
             end;
         end;
 
+        AddJSONProperty(ResultProps, 'board', Board.FileName);
         AddJSONInteger(ResultProps, 'checked_count', CheckedCount);
         AddJSONInteger(ResultProps, 'hidden_count', HiddenCount);
         AddJSONInteger(ResultProps, 'designators_with_violations', DirtyCount);

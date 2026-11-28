@@ -196,6 +196,84 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await bridge.execute_command("run_drc", {}, watcher=watch))["execution_state"], "unknown")
             script.assert_not_awaited()
 
+    async def test_managed_silk_export_binds_distinct_files_to_their_receipts(self):
+        bridge = main.AltiumBridge()
+        bridge._managed_enabled = True
+        bridge.config.script_path = str(main.DEFAULT_SCRIPT_PATH)
+        command = "export_silkscreen_data"
+        endpoint = ManagedEndpoint(42, "b" * 32, "test-build", "26.11", frozenset({command}))
+        remembered = str(self.root / "Remembered.PcbDoc")
+        (self.root / "last_board.txt").write_text(remembered + "\n", encoding="utf-8-sig")
+
+        async def execute(_endpoint, request_id, native_command, params, _timeout, before_send):
+            self.assertEqual(native_command, command)
+            output = self.root / f"silk_data-{request_id}.txt"
+            self.assertEqual(params, {"silkscreen_output_file": str(output), "remembered_board_path": remembered})
+            before_send()
+            self.assertEqual(bridge._pending.load()["silkscreen_output_file"], str(output))
+            return "terminal", {"success": True, "result": {"file": str(output)}}
+
+        with patch.object(bridge._managed, "endpoint", new=AsyncMock(return_value=endpoint)), \
+                patch.object(bridge._managed, "execute", side_effect=execute), \
+                patch.object(bridge, "_execute_command_locked", new=AsyncMock()) as script:
+            first = await bridge.execute_command(command, {})
+            second = await bridge.execute_command(command, {})
+        self.assertNotEqual(first["result"]["file"], second["result"]["file"])
+        script.assert_not_awaited()
+        self.assertIsNone(bridge._pending.load())
+
+    async def test_silk_check_and_geometry_export_share_the_owner(self):
+        bridge = main.AltiumBridge()
+        board = str(self.root / "Exact.PcbDoc")
+        export = self.root / "silk_data.txt"
+        commands = []
+
+        async def execute(command, _params):
+            self.assertTrue(bridge._command_lock.locked())
+            commands.append(command)
+            if command == "check_silkscreen":
+                return {"success": True, "result": {"board": board, "checked_count": 0}}
+            main.write_altium_text(export, f"V|1\nB|{board}\n")
+            return {"success": True, "result": {"file": str(export)}}
+
+        with patch.object(main, "altium_bridge", bridge), \
+                patch.object(main, "_silk_snapshot", {"board": None, "time": 0.0}), \
+                patch.object(bridge, "_execute_under_owner", side_effect=execute):
+            result = json.loads(await main.check_silkscreen(None))
+        self.assertEqual(result["board"], board)
+        self.assertEqual(commands, ["check_silkscreen", "export_silkscreen_data"])
+
+    async def test_unresolved_temporary_native_spec_is_retained_for_reconciliation(self):
+        bridge = main.AltiumBridge()
+        bridge._managed_enabled = True
+        bridge.config.script_path = str(main.DEFAULT_SCRIPT_PATH)
+        command = "place_copper"
+        endpoint = ManagedEndpoint(42, "b" * 32, "test-build", "26.11", frozenset({command}))
+
+        async def timeout(_endpoint, request_id, native_command, params, _timeout, before_send):
+            self.assertEqual(native_command, command)
+            before_send()
+            held = bridge._pending.load()
+            self.assertEqual(held["request_id"], request_id)
+            self.assertEqual(held["temporary_spec_file"], params["copper_spec_file"])
+            raise ManagedOutcomeUnknown("lost response")
+
+        with patch.object(bridge._managed, "endpoint", new=AsyncMock(return_value=endpoint)), \
+                patch.object(bridge._managed, "execute", side_effect=timeout):
+            result = await bridge.execute_with_temporary_spec(command, {}, "copper_spec_file", "copper_spec_", "exact input\n")
+        spec = Path(result["pending_command"]["temporary_spec_file"])
+        self.assertEqual(main.read_altium_text(spec), "exact input\n")
+        terminal = {"success": True, "request_id": result["request_id"]}
+        with patch.object(bridge._managed, "response", new=AsyncMock(return_value=terminal)):
+            self.assertIsNone(await bridge._reconcile_pending_command())
+        self.assertFalse(spec.exists())
+
+    def test_pcb_library_cannot_replace_the_remembered_board(self):
+        board = str(self.root / "Exact.PcbDoc")
+        main.AltiumBridge._remember_managed_target({"managed_board_path": board})
+        main.AltiumBridge._remember_managed_target({"managed_board_path": str(self.root / "Parts.PcbLib")})
+        self.assertEqual(main.read_altium_text(self.root / "last_board.txt"), board + "\n")
+
     def stage_inventory_tables(self, directory):
         staging = directory / "native-inventory"
         staging.mkdir()

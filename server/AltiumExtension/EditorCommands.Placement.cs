@@ -13,18 +13,17 @@ internal sealed partial class EditorCommands
     private sealed record ComponentTextMove(int X, int Y, double Rotation, int Height, int Width,
         bool Visible, TTextAutoposition AutoPosition);
 
-    private object PlacePcbComponents(JsonElement parameters)
+    private object PlacePcbComponents(JsonElement parameters, Action markNativeStarted)
     {
-        string boardPath = StringParameter(parameters, "board_path");
-        if (boardPath.Length == 0 && client.GetDXPWorkspace()?.DM_FocusedProject() is null)
-            throw new CommandUnavailable("There is no focused PCB project");
-        var board = RequireActivePcb(boardPath);
-        var server = PCB.GlobalVars.PCBServer
-                     ?? throw new CommandUnavailable("The PCB editor is unavailable");
         if (!parameters.TryGetProperty("placements", out var entries) ||
             entries.ValueKind != JsonValueKind.Array || entries.GetArrayLength() == 0)
             throw new CommandUnavailable("A placement batch requires at least one placement");
 
+        var server = PCB.GlobalVars.PCBServer
+                     ?? throw new CommandUnavailable("The PCB editor is unavailable");
+        var board = ResolveQueryBoard(parameters, markNativeStarted, out var failure);
+        if (board is null)
+            return failure!;
         var originX = board.GetState_XOrigin();
         var originY = board.GetState_YOrigin();
         var requireAll = StringParameter(parameters, "placement_require_all") == "true";
@@ -60,6 +59,7 @@ internal sealed partial class EditorCommands
             components.Add((move, component));
         }
 
+        markNativeStarted();
         var movedTexts = new List<IPCB_Text>();
         var placed = new List<object>();
         server.PreProcess();
@@ -109,18 +109,7 @@ internal sealed partial class EditorCommands
 
         // Batch DRC reads the rebuilt stroke geometry for the moved text.
         foreach (var text in movedTexts)
-        {
-            text.BeginModify();
-            try
-            {
-                text.SetState_XSizeYSize();
-            }
-            finally
-            {
-                text.EndModify();
-            }
-            text.GraphicallyInvalidate();
-        }
+            RebuildSilkText(text);
         DXP.Utils.RunCommand("PCB:Zoom", "Action=Redraw", client.GetCurrentView());
 
         return Success(new { placed_count = placed.Count, missing_designators = missing, components = placed });

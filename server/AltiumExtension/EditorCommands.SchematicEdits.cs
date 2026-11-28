@@ -21,7 +21,7 @@ internal sealed partial class EditorCommands
         internal DXP.Point PointAt(int index) => new() { X = Integer(index), Y = Integer(index + 1) };
     }
 
-    private object EditManagedSchematic(JsonElement parameters)
+    private object EditManagedSchematic(JsonElement parameters, Action markNativeStarted)
     {
         bool hasSave = parameters.TryGetProperty("save", out var saveValue);
         if (hasSave && saveValue.ValueKind is not (JsonValueKind.True or JsonValueKind.False or JsonValueKind.Null))
@@ -40,6 +40,7 @@ internal sealed partial class EditorCommands
         {
             if (!File.Exists(path))
                 return Error($"Sheet not found: {path}");
+            markNativeStarted();
             editor = client.OpenDocument("SCH", path);
             if (editor is null || !ProjectPathsMatch(editor.GetFileName(), path))
                 return Error($"{path} is not a schematic sheet that could be opened", uncertain: true);
@@ -53,13 +54,14 @@ internal sealed partial class EditorCommands
 
         int applied = 0;
         var errors = new List<string>();
+        markNativeStarted();
         process.PreProcess(sheet, "");
         try
         {
             foreach (var edit in edits)
             {
                 string? error;
-                try { error = ApplyManagedSchematicEdit(server, robot, sheet, edit); }
+                try { error = ApplyManagedSchematicEdit(server, robot, sheet, editor, edit); }
                 catch (Exception failure) when (failure is COMException or InvalidOperationException or InvalidCastException
                     or FormatException or OverflowException or NotImplementedException)
                 {
@@ -116,6 +118,7 @@ internal sealed partial class EditorCommands
                 "WIRE" => fields.Length >= 5 && fields.Length % 2 == 1,
                 "SHEETSYM" => fields.Length == 13,
                 "SHEETENTRY" => fields.Length == 8,
+                "PLACE" => IsSchematicPlacementRecord(fields),
                 _ => false
             };
             if (!supported)
@@ -125,14 +128,15 @@ internal sealed partial class EditorCommands
         return edits;
     }
 
-    private static string? ApplyManagedSchematicEdit(ISch_ServerInterface server, ISch_RobotManager robot,
-        ISch_Document sheet, SchematicEditRecord edit) => edit.Kind switch
+    private string? ApplyManagedSchematicEdit(ISch_ServerInterface server, ISch_RobotManager robot,
+        ISch_Document sheet, IServerDocument editor, SchematicEditRecord edit) => edit.Kind switch
     {
         "MOVE" or "DELETE" or "PARAM" or "TEXT" => EditManagedPlacedComponent(server, robot, sheet, edit),
         "DELETE_AT" => DeleteManagedSchematicObjects(robot, sheet, edit),
         "WIREVTX" => MoveManagedWireVertex(robot, sheet, edit.PointAt(1), edit.PointAt(3)),
         "LABELMOVE" => MoveManagedNetLabel(robot, sheet, edit),
         "SHEETSYM" or "SHEETENTRY" => EditManagedSchematicHierarchy(robot, sheet, edit),
+        "PLACE" => PlaceManagedSchComponent(server, robot, sheet, editor, edit),
         _ => AddManagedSchematicPrimitive(server, robot, sheet, edit)
     };
 

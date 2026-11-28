@@ -194,6 +194,17 @@ MUTATING_COMMANDS = {
     "add_tented_vias_around_keepout_contour", "set_pcb_layer_names_by_id",
     "clear_pcb_route_tool_path_layer", "pcb_routing.batch", "pcb_routing.polygon",
     "pcb_routing.repour", "pcb_routing.undo",
+    "place_designators", "edit_silk_graphics", "auto_place_silkscreen",
+    "layout_duplicator_repair_copied_nets",
+}
+
+MANAGED_REMEMBERED_BOARD_COMMANDS = script_bundle.RESIDENT_COMMAND_GROUPS["pcb_label_workflow"] | {
+    "auto_place_silkscreen", "take_view_screenshot", "create_pcb_rule", "query_objects", "which_rule", "query_restore",
+    "place_components", "set_component_position", "move_components", "get_component_primitives", "get_routing_geometry",
+    "layout_duplicator", "layout_duplicator_apply", "layout_duplicator_repair_copied_nets",
+    "geometry", "edit_pcb_objects",
+    "create_polygon_pour", "create_cutout", "repour_polygons", "pour_report",
+    "copy_pcb_polygon_geometry", "copy_selected_fill_to_signal_layers", "add_tented_vias_around_keepout_contour",
 }
 
 # Present while a script the MCP launched is stuck (paused in Altium's
@@ -270,6 +281,7 @@ mcp = FastMCP("AltiumMCP", instructions="Altium integration through the Model Co
 READ_ONLY = ToolAnnotations(readOnlyHint=True)
 _resident_workflow: ContextVar[Optional[str]] = ContextVar("resident_workflow", default=None)
 _managed_watch_pid: ContextVar[Optional[int]] = ContextVar("managed_watch_pid", default=None)
+_owned_native_spec: ContextVar[Optional[str]] = ContextVar("owned_native_spec", default=None)
 
 
 def _tool(read_only: bool = False):
@@ -724,6 +736,41 @@ class AltiumBridge:
             task.add_done_callback(lambda done: done.exception() if not done.cancelled() else None)
             raise
 
+    async def execute_with_temporary_spec(self, command, params, field, prefix, contents,
+                                          timeout=RESPONSE_TIMEOUT):
+        async def run():
+            async with self.exclusive_execution(bridge_script=True) as problem:
+                if problem:
+                    return problem
+                fd, name = tempfile.mkstemp(prefix=prefix, suffix=".txt", dir=EXCHANGE_DIR)
+                os.close(fd)
+                token = _owned_native_spec.set(name)
+                try:
+                    write_altium_text(name, contents)
+                    return await self._execute_under_owner(command, {**params, field: name}, timeout)
+                finally:
+                    _owned_native_spec.reset(token)
+                    try:
+                        pending = self._pending.load()
+                    except (OSError, ValueError):
+                        pending = {"temporary_spec_file": name}
+                    if not pending or pending.get("temporary_spec_file") != name:
+                        self._remove_owned_spec(name)
+
+        return await self._finish_execution(run())
+
+    @staticmethod
+    def _remove_owned_spec(name):
+        if not isinstance(name, str):
+            return
+        path = Path(name)
+        if path.parent != EXCHANGE_DIR or not re.fullmatch(r"(?:symbols|copper)_spec_\w+\.txt", path.name):
+            return
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            logger.warning("Could not remove completed Altium specification %s", path)
+
     @asynccontextmanager
     async def exclusive_execution(self, *, bridge_script=False):
         """Serialize bridge and sandbox work against the same Altium instance."""
@@ -773,6 +820,7 @@ class AltiumBridge:
                                 "error": "The completed PCB edit needs an exact inventory, but its target context is missing."}
                     self._stage_routing_inventory(context, response, pending)
                 self._pending.archive(pending, response)
+                self._remove_owned_spec(pending.get("temporary_spec_file"))
             if self._routing_inventory_receipt.is_file():
                 capture = self._read_routing_inventory_receipt()
                 result = await self._complete_routing_inventory(capture["params"], RESPONSE_TIMEOUT, capture["response"])
@@ -934,6 +982,8 @@ class AltiumBridge:
                                 ("managed_project_path", "last_project.txt")):
             path = result.pop(field, None)
             if isinstance(path, str) and Path(path).is_absolute():
+                if field == "managed_board_path" and Path(path).suffix.lower() != ".pcbdoc":
+                    continue
                 try:
                     write_altium_text(EXCHANGE_DIR / filename, path + "\n")
                 except OSError as error:
@@ -987,18 +1037,28 @@ class AltiumBridge:
             "operation_directory": params.get("operation_directory"), "transport": "managed",
             "pid": endpoint.pid, "instance_id": endpoint.instance_id, "build": endpoint.build,
         }
+        if spec := _owned_native_spec.get():
+            receipt["temporary_spec_file"] = spec
         if managed_command in ("pcb_routing_snapshot", "pcb_routing_undo", "pcb_routing_repour"):
             receipt["routing_inventory_context"] = {
                 field: params.get(field) for field in ("operation", "expected_board", "operation_directory", "snapshot_id")
             }
         observe = None
         options = {}
-        if managed_command in {"take_view_screenshot", "create_pcb_rule", "query_objects", "which_rule", "query_restore"}:
+        if managed_command in MANAGED_REMEMBERED_BOARD_COMMANDS:
             try:
                 remembered = read_altium_text(EXCHANGE_DIR / "last_board.txt").partition("\n")[0].strip()
             except OSError:
                 remembered = ""
             params = {**params, "remembered_board_path": remembered}
+        if managed_command == "export_silkscreen_data":
+            output = EXCHANGE_DIR / f"silk_data-{request_id}.txt"
+            params = {**params, "silkscreen_output_file": str(output)}
+            receipt["silkscreen_output_file"] = str(output)
+        if managed_command == "build_circuit":
+            params = {**params, "circuit_spec_file": str(EXCHANGE_DIR / "circuit_spec.txt"),
+                      "parameter_placement_file": str(EXCHANGE_DIR / "param_placement.txt"),
+                      "pin_map_file": str(EXCHANGE_DIR / "pin_map.txt")}
         if watcher is not None:
             observe = asyncio.create_task(self._watch_managed_start(endpoint, request_id, watcher))
             if command == "run_drc":
@@ -1030,8 +1090,9 @@ class AltiumBridge:
             return None
         state, result = reply
         if state == "not_started":
-            self._pending.discard()
-            logger.info("Managed adapter declined %s before execution: %s", managed_command, result.get("error", ""))
+            self._pending.archive(receipt, {**result, "request_id": request_id, "execution_state": "not_started"})
+            logger.info("Managed adapter declined %s before execution (request_id=%s, pid=%s, build=%s): %s",
+                        managed_command, request_id, endpoint.pid, endpoint.build, result.get("error", ""))
             return None
         self._remember_managed_target(result)
         response = {**result, "request_id": request_id}
@@ -1281,6 +1342,8 @@ class AltiumBridge:
                 "created_unix": time.time(),
                 "operation_directory": params.get("operation_directory"),
             }
+            if spec := _owned_native_spec.get():
+                receipt["temporary_spec_file"] = spec
             if command == "pcb_routing" and params.get("operation") == "format_managed_inventory":
                 receipt["operation"] = "format_managed_inventory"
             payload = {"command": command, "request_id": request_id, **params}
@@ -3238,12 +3301,19 @@ async def build_schematic(ctx: Context, parts: list, wires: list = None,
     for nt in (notes or []):
         lines.append(f"NOTE|{c(nt['x'])}|{c(nt['y'])}|{nt['text']}")
 
-    spec_path = Path("C:/Users/Public/altium_mcp/circuit_spec.txt")
-    spec_path.parent.mkdir(parents=True, exist_ok=True)
-    # Part descriptions carry characters that are not plain ASCII
-    write_altium_text(spec_path, "\n".join(lines) + "\n")
+    return await altium_bridge._finish_execution(_execute_schematic_build(lines))
 
-    response = await altium_bridge.execute_command("build_circuit", {})
+
+async def _execute_schematic_build(lines: list[str]) -> str:
+    async with altium_bridge.exclusive_execution(bridge_script=True) as problem:
+        if problem:
+            return json.dumps(problem)
+        # Native build uses a fixed spec and pin map. Keep both file accesses
+        # under the same owner as the invocation, including a client disconnect.
+        write_altium_text(EXCHANGE_DIR / "circuit_spec.txt", "\n".join(lines) + "\n")
+        response = await altium_bridge._execute_under_owner("build_circuit", {})
+        pm = EXCHANGE_DIR / "pin_map.txt"
+        pin_rows = read_altium_text(pm).splitlines() if response.get("success") and pm.is_file() else []
     if not response.get("success", False):
         return json.dumps({"success": False,
                            "error": response.get("error", "unknown error")})
@@ -3257,12 +3327,10 @@ async def build_schematic(ctx: Context, parts: list, wires: list = None,
 
     # Hand back the measured pin map so the caller can route a second pass
     pin_map = {}
-    pm = Path("C:/Users/Public/altium_mcp/pin_map.txt")
-    if pm.is_file():
-        for line in read_altium_text(pm).splitlines():
-            f = line.strip().split("|")
-            if len(f) == 5 and f[0] == "PIN":
-                pin_map.setdefault(f[1], {})[f[2]] = [int(f[3]) / 10000, int(f[4]) / 10000]
+    for line in pin_rows:
+        f = line.strip().split("|")
+        if len(f) == 5 and f[0] == "PIN":
+            pin_map.setdefault(f[1], {})[f[2]] = [int(f[3]) / 10000, int(f[4]) / 10000]
     result["pin_map"] = pin_map
     result["pin_map_note"] = ("Absolute electrical connection points. Route "
                               "wires from these, not from predicted offsets.")
@@ -3726,26 +3794,15 @@ async def create_symbols_batch(ctx: Context, spec_file: str) -> str:
     # (8.3) or forward-slash path would open a second copy of a library that
     # is open. Altium gets a copy with the long path; the caller's file is
     # left as it is.
-    copy = None
     try:
         fixed = spec_with_long_library(read_altium_text(spec_file))
     except OSError:
         fixed = None  # missing or unreadable: the script reports it
     if fixed is not None:
-        fd, copy = tempfile.mkstemp(prefix="symbols_spec_", suffix=".txt", dir=EXCHANGE_DIR)
-        os.close(fd)
-        write_altium_text(copy, fixed)
-    try:
-        response = await altium_bridge.execute_command(
-            "create_symbols_batch",
-            {"spec_file": copy or spec_file}
-        )
-    finally:
-        if copy:
-            try:
-                os.remove(copy)
-            except OSError:
-                pass
+        response = await altium_bridge.execute_with_temporary_spec(
+            "create_symbols_batch", {}, "spec_file", "symbols_spec_", fixed)
+    else:
+        response = await altium_bridge.execute_command("create_symbols_batch", {"spec_file": spec_file})
 
     if not response.get("success", False):
         error_msg = response.get("error", "Unknown error")
@@ -5057,24 +5114,73 @@ async def route_track(ctx: Context, net_name: str, layer: str, width_mils: float
 # Edits made by hand in Altium are seen after that, or with refresh=True.
 SILK_SNAPSHOT_SECONDS = 900
 _silk_snapshot = {"board": None, "time": 0.0}
+_silk_owner: ContextVar[bool] = ContextVar("silk_owner", default=False)
+
+
+class _SilkOwnerUnavailable(RuntimeError):
+    def __init__(self, response):
+        super().__init__(response.get("error", "Altium is unavailable"))
+        self.response = response
+
+
+async def _run_silk_owned(action):
+    if _silk_owner.get():
+        return await action()
+
+    async def execute():
+        async with altium_bridge.exclusive_execution(bridge_script=True) as problem:
+            if problem:
+                raise _SilkOwnerUnavailable(problem)
+            token = _silk_owner.set(True)
+            try:
+                return await action()
+            finally:
+                _silk_owner.reset(token)
+
+    return await altium_bridge._finish_execution(execute())
+
+
+def _silk_serialized(fn):
+    @wraps(fn)
+    async def run(*args, **kwargs):
+        try:
+            return await _run_silk_owned(lambda: fn(*args, **kwargs))
+        except _SilkOwnerUnavailable as error:
+            return json.dumps(error.response)
+    return run
 
 async def _silk_board(refresh: bool = False):
     """The board's silkscreen geometry, exported from Altium when needed."""
     snap = _silk_snapshot
-    if refresh or snap["board"] is None or time.time() - snap["time"] > SILK_SNAPSHOT_SECONDS:
-        response = await altium_bridge.execute_command("export_silkscreen_data", {})
+    if not refresh and snap["board"] is not None and time.time() - snap["time"] <= SILK_SNAPSHOT_SECONDS:
+        return snap["board"]
+
+    async def load():
+        response = await altium_bridge._execute_under_owner("export_silkscreen_data", {})
         if not response.get("success", False):
             raise RuntimeError(response.get("error", "Unknown error"))
         result = response.get("result", {})
         if isinstance(result, str):
             result = json.loads(result)
-        text = read_altium_text(result["file"])
+        source = Path(result["file"])
+        managed_output = EXCHANGE_DIR / f"silk_data-{response.get('request_id')}.txt"
+        text = read_altium_text(source)
+        if source == managed_output:
+            try:
+                source.unlink(missing_ok=True)
+            except OSError:
+                logger.warning("Could not remove consumed silkscreen export %s", source)
         snap["board"], snap["time"] = silkscreen.Board(text), time.time()
-    return snap["board"]
+        return snap["board"]
 
-async def _check_silk_drc(designators: list = None) -> dict:
+    return await _run_silk_owned(load)
+
+
+async def _check_silk_drc(designators: list = None, expected_board: str = "") -> dict:
     params = {"designators": designators} if designators else {}
-    response = await altium_bridge.execute_command("check_silkscreen", params)
+    if expected_board:
+        params["board"] = expected_board.replace("\\", "/")
+    response = await altium_bridge._execute_under_owner("check_silkscreen", params)
     if not response.get("success", False):
         raise RuntimeError(response.get("error", "Unknown error"))
     result = response.get("result", {})
@@ -5303,8 +5409,15 @@ async def auto_place_silkscreen(ctx: Context, designators: list = None, selected
         params["outline_layer"] = component_outline_layer
 
     logger.info(f"auto_place_silkscreen ({source}): {params}")
-    response = await altium_bridge.execute_command("auto_place_silkscreen", params, timeout=1800)
-    _silk_snapshot["board"] = None      # every designator may have moved
+    async def apply():
+        response = await altium_bridge._execute_under_owner("auto_place_silkscreen", params, timeout=1800)
+        _silk_snapshot["board"] = None      # every designator may have moved
+        return response
+
+    try:
+        response = await _run_silk_owned(apply)
+    except _SilkOwnerUnavailable as error:
+        response = error.response
     if not response.get("success", False):
         return json.dumps({"success": False, "error": f"Auto placer failed: {response.get('error', 'Unknown error')}"})
     result = response.get("result", {})
@@ -5321,6 +5434,7 @@ async def auto_place_silkscreen(ctx: Context, designators: list = None, selected
     return json.dumps(result, indent=2)
 
 @_tool(read_only=True)
+@_silk_serialized
 async def check_silkscreen(ctx: Context, designators: list = None, preview: bool = False):
     """
     Find the designators that need work. Start and finish silkscreen cleanup
@@ -5351,6 +5465,8 @@ async def check_silkscreen(ctx: Context, designators: list = None, preview: bool
     try:
         drc = await _check_silk_drc(designators)
         board = await _silk_board(refresh=True)
+        if drc.get("board") and os.path.normcase(os.path.normpath(drc["board"])) != os.path.normcase(os.path.normpath(board.file)):
+            raise RuntimeError("The focused PCB changed between native silkscreen checks and geometry export")
     except Exception as e:
         return json.dumps({"success": False, "error": f"Failed to check silkscreen: {e}"})
 
@@ -5555,6 +5671,7 @@ async def get_designator_options(ctx: Context, designators: list, count: int = 5
     return [json.dumps(out, indent=2)] + images
 
 @_tool()
+@_silk_serialized
 async def set_designator_positions(ctx: Context, placements: list, dry_run: bool = False,
                                    verify: bool = True) -> str:
     """
@@ -5645,8 +5762,9 @@ async def set_designator_positions(ctx: Context, placements: list, dry_run: bool
     if board.file:
         # Altium refuses the moves if another PCB is focused by now
         params["board"] = board.file.replace("\\", "/")
-    response = await altium_bridge.execute_command("place_designators", params)
+    response = await altium_bridge._execute_under_owner("place_designators", params)
     if not response.get("success", False):
+        _silk_snapshot["board"] = None
         return json.dumps({"success": False, "error": f"Failed to move designators: {response.get('error', 'Unknown error')}"})
     result = response.get("result", {})
     if isinstance(result, str):
@@ -5673,7 +5791,7 @@ async def set_designator_positions(ctx: Context, placements: list, dry_run: bool
     grouped = {}
     if verify and moved:
         try:
-            grouped = _group_silk_violations(await _check_silk_drc(moved))
+            grouped = _group_silk_violations(await _check_silk_drc(moved, board.file))
         except Exception as e:
             grouped = {d: [f"DRC check failed: {e}"] for d in moved}
     quality = silkscreen.evaluate(board, {d: (final[d].text_box, final[d].text_rotation) for d in moved},
@@ -5830,6 +5948,7 @@ async def get_label_block_options(ctx: Context, designators: list, count: int = 
     return [json.dumps(out, indent=2)] + [MCPImage(data=_block_image(board, o), format="png") for o in options]
 
 @_tool()
+@_silk_serialized
 async def place_label_block(ctx: Context, designators: list, option: int = 1,
                             whole_row: bool = True) -> str:
     """
@@ -5882,7 +6001,7 @@ async def place_label_block(ctx: Context, designators: list, option: int = 1,
         return json.dumps({"success": False, "error": moved.get("error", "moving the labels failed")})
     graphic_problems = []
     if items:
-        response = await altium_bridge.execute_command(
+        response = await altium_bridge._execute_under_owner(
             "edit_silk_graphics", {"items": items, "board": board.file.replace("\\", "/")})
         if not response.get("success", False):
             _silk_snapshot["board"] = None
@@ -5897,7 +6016,7 @@ async def place_label_block(ctx: Context, designators: list, option: int = 1,
             graphic_problems.append(f"old link graphics not found: {result['not_found']}")
         _update_snapshot_graphics(old, opt)
     try:
-        label_problems = _group_silk_violations(await _check_silk_drc(list(members)))
+        label_problems = _group_silk_violations(await _check_silk_drc(list(members), board.file))
     except Exception as e:
         label_problems = {d: [f"DRC check failed: {e}"] for d in members}
 
@@ -5915,6 +6034,7 @@ async def place_label_block(ctx: Context, designators: list, option: int = 1,
     return json.dumps(out, indent=2)
 
 @_tool()
+@_silk_serialized
 async def remove_label_block(ctx: Context, designators: list) -> str:
     """
     Remove the label block of these parts: its link graphics (leader or
@@ -5938,7 +6058,7 @@ async def remove_label_block(ctx: Context, designators: list) -> str:
         return json.dumps({"success": False, "error": f"no label block holds any of {sorted(names)}"})
     items = [i for r in old for i in label_blocks.to_items(r["side"], r["graphics"], "-")]
     if items:
-        response = await altium_bridge.execute_command(
+        response = await altium_bridge._execute_under_owner(
             "edit_silk_graphics", {"items": items, "board": board.file.replace("\\", "/")})
         if not response.get("success", False):
             _silk_snapshot["board"] = None
@@ -6210,20 +6330,10 @@ async def place_copper(ctx: Context, tracks: list = None, arcs: list = None, via
         return json.dumps({"success": False, "error": f"Nothing was added: {what}"})
     if not lines:
         return json.dumps({"success": False, "error": "Nothing to add"})
-    fd, spec = tempfile.mkstemp(prefix="copper_spec_", suffix=".txt", dir=EXCHANGE_DIR)
-    os.close(fd)
-    try:
-        write_altium_text(spec, "\n".join(lines) + "\n")
-        params = {"copper_spec_file": spec}
-        if board_path:
-            params["board_path"] = long_path(board_path)
-        response = await altium_bridge.execute_command("place_copper", params,
-                                                       timeout=max(RESPONSE_TIMEOUT, 60 + len(lines) / 20))
-    finally:
-        try:
-            os.remove(spec)
-        except OSError:
-            pass
+    params = {"board_path": long_path(board_path)} if board_path else {}
+    response = await altium_bridge.execute_with_temporary_spec(
+        "place_copper", params, "copper_spec_file", "copper_spec_", "\n".join(lines) + "\n",
+        timeout=max(RESPONSE_TIMEOUT, 60 + len(lines) / 20))
     if not response.get("success", False):
         return json.dumps({"success": False, "error": f"Failed to add the copper: {response.get('error', 'unknown error')}"})
     result = response.get("result", {})

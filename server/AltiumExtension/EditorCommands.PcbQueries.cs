@@ -156,7 +156,7 @@ internal sealed partial class EditorCommands
         string path = NormalizedProjectPath(board.GetState_FileName());
         if (!savedQuerySelections.TryGetValue(path, out var saved))
             return Success(new { success = true, restored = false });
-        if (!SameQueryBoard(board, saved.Board))
+        if (!SameNativeObject(board, saved.Board))
             return QueryRecoveryError(path, "The saved selection belongs to a different editor instance");
 
         markNativeStarted();
@@ -178,7 +178,7 @@ internal sealed partial class EditorCommands
         var view = QueryView(path);
         if (savedQuerySelections.TryGetValue(path, out var prior))
         {
-            if (!SameQueryBoard(board, prior.Board))
+            if (!SameNativeObject(board, prior.Board))
                 return QueryRecoveryError(path, "The saved selection belongs to a different editor instance");
             markNativeStarted();
             try
@@ -317,7 +317,7 @@ internal sealed partial class EditorCommands
         return RequireActivePcb(requested);
     }
 
-    private static bool SameQueryBoard(IPCB_Board left, IPCB_Board right)
+    private static bool SameNativeObject(object left, object right)
     {
         if (ReferenceEquals(left, right))
             return true;
@@ -345,7 +345,7 @@ internal sealed partial class EditorCommands
     private int RestoreNativeQuerySelection(string path, SavedQuerySelection saved, IServerDocumentView view)
     {
         var current = PCB.GlobalVars.PCBServer?.GetCurrentPCBBoard();
-        if (current is null || !SameQueryBoard(current, saved.Board))
+        if (current is null || !SameNativeObject(current, saved.Board))
             throw new InvalidOperationException("The saved query selection belongs to a different instance of the PCB editor");
 
         saved.Board.SelectedObjects_Clear();

@@ -30,7 +30,7 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
         string? InstanceId);
     private sealed record Reply(int Protocol, string? RequestId, string State, object Result);
     private sealed record Invocation(Reply Reply, long UiStart, long UiEnd);
-    private sealed record Completed(Reply Reply, byte[] Frame, object? TimingsMs);
+    private sealed record Completed(Reply Reply, byte[] Frame, object? TimingsMs, bool NativeStarted);
     private sealed record Pending(Guid Id, long Accepted, TaskCompletionSource<byte[]> Completion)
     {
         internal bool NativeStarted { get; set; }
@@ -171,7 +171,7 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
                         Error: "The Altium editor is processing another managed bridge request",
                         ExecutionState: "not_started"));
                     byte[] frame = Encode(refusal);
-                    StoreCompleted(id, new Completed(refusal, frame, null));
+                    StoreCompleted(id, new Completed(refusal, frame, null, false));
                     return frame;
                 }
                 result = existing.Completion.Task;
@@ -201,7 +201,7 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
                 instance_id = instanceId,
                 status = completed is { Reply.Result: EditorReply { ExecutionState: "unknown" } } ? "unknown"
                     : completed is not null ? "terminal" : pending?.Id == id ? "pending" : "unknown",
-                native_started = pending?.Id == id && pending.NativeStarted,
+                native_started = completed?.NativeStarted ?? (pending?.Id == id && pending.NativeStarted),
                 result = completed?.Reply.Result,
                 timings_ms = completed?.TimingsMs
             });
@@ -250,7 +250,7 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
                 accepted_to_ui = Stopwatch.GetElapsedTime(owned.Accepted, invocation.UiStart).TotalMilliseconds,
                 native_ui = Stopwatch.GetElapsedTime(invocation.UiStart, invocation.UiEnd).TotalMilliseconds,
                 encode = Stopwatch.GetElapsedTime(encodeStart, encodeEnd).TotalMilliseconds
-            }));
+            }, owned.NativeStarted));
             pending = null;
         }
         owned.Completion.SetResult(frame);
@@ -289,12 +289,19 @@ internal sealed class BridgePipe(Control dispatcher, EditorCommands commands)
         catch (Exception error)
         {
             Trace.TraceError("Altium managed command {0}: {1}", request.Command, error);
+            CSharpPlugin.SdkStartupLog.Write($"Managed command {request.Command} ({request.RequestId}) failed: {error}");
             return Terminal(request.RequestId, commands.RememberTargets(EditorCommands.Error(error.Message,
                 uncertain: IsMutation(request))));
         }
     }
 
-    private bool IsMutation(Request request) => commands.Mutations.Contains(request.Command, StringComparer.Ordinal);
+    private bool IsMutation(Request request)
+    {
+        if (request.Command == "geometry" && request.Params.TryGetProperty("geometry", out var operation) &&
+            operation.ValueKind == JsonValueKind.String)
+            return operation.GetString() is "route" or "drag";
+        return commands.Mutations.Contains(request.Command, StringComparer.Ordinal);
+    }
 
     private static Reply Terminal(string? id, object result) => new(ProtocolVersion, id, "terminal", result);
     private static Reply Refused(string? id, string message) => new(ProtocolVersion, id, "not_started", EditorCommands.Error(message));

@@ -459,7 +459,11 @@ internal sealed partial class EditorCommands
         }
 
         markNativeStarted();
-        CreateSymbolInLibrary(target.Value.Library, target.Value.Document, spec, rules);
+        var destination = target.Value;
+        CreateSymbolInLibrary(destination.Library, destination.Document, spec, rules,
+            registerAfterActivation: rules is null
+                ? component => RegisterCreatedSymbolsForUndo(destination.Library, [component])
+                : null);
         return Success(new
         {
             success = true,
@@ -648,10 +652,10 @@ internal sealed partial class EditorCommands
     };
 
     private void CreateSymbolInLibrary(ISch_Lib library, IServerDocument document, SymbolCreateSpec spec,
-        ReferenceRules? referenceRules = null)
+        ReferenceRules? referenceRules = null, Action<ISch_Component>? registerAfterActivation = null)
     {
         var server = SCH.GlobalVars.SchServer;
-        var process = client.GetProcessControl();
+        var process = registerAfterActivation is null ? client.GetProcessControl() : GetSymbolCreationProcessControl();
         var robot = server.GetState_RobotManager();
         var reference = referenceRules is null ? null : library.GetState_Current_SchComponent();
         var replaced = FindSymbolForCreationReplacement(library, spec.Name, referenceRules is not null);
@@ -677,13 +681,15 @@ internal sealed partial class EditorCommands
                     library.RemoveSchComponent(replaced);
                 publicationAttempted = true;
                 library.AddSchComponent(component);
-                robot.SendMessage(library, SCHConstant.BroadCast, SCHConstant.SCHMPrimitiveRegistration, component);
+                if (registerAfterActivation is null)
+                    robot.SendMessage(library, SCHConstant.BroadCast, SCHConstant.SCHMPrimitiveRegistration, component);
             }
             finally
             {
                 process.PostProcess(library, "");
             }
             library.SetState_Current_SchComponent(component);
+            registerAfterActivation?.Invoke(component);
             library.GraphicallyInvalidate();
             document.SetModified(true);
         }
@@ -697,6 +703,37 @@ internal sealed partial class EditorCommands
             }
         }
     }
+
+    private void RegisterCreatedSymbolsForUndo(ISch_Lib library, IReadOnlyList<ISch_Component> components)
+    {
+        // Register after activation so the new active symbol owns the Undo entry.
+        var active = library.GetState_Current_SchComponent()
+            ?? throw new InvalidOperationException("The created schematic symbol has no active editor symbol.");
+        var process = GetSymbolCreationProcessControl();
+        var robot = SCH.GlobalVars.SchServer.GetState_RobotManager();
+        process.PreProcess(library, "");
+        try
+        {
+            active.UpdatePart_PreProcess();
+            try
+            {
+                foreach (var component in components)
+                    robot.SendMessage(library, SCHConstant.BroadCast, SCHConstant.SCHMPrimitiveRegistration, component);
+            }
+            finally
+            {
+                active.UpdatePart_PostProcess();
+            }
+        }
+        finally
+        {
+            process.PostProcess(library, "");
+        }
+    }
+
+    // Consecutive creation entries must use the schematic module's process controller.
+    private IProcessControl GetSymbolCreationProcessControl() =>
+        client.GetServerModuleByName("SCH")?.GetProcessControl() ?? client.GetProcessControl();
 
     private static void DrawExplicitSymbol(ISch_ServerInterface server, ISch_Component component, SymbolCreateSpec spec)
     {

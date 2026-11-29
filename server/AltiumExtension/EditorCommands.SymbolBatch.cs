@@ -39,6 +39,9 @@ internal sealed partial class EditorCommands
         var pins = new List<string>();
         var graphics = new List<string>();
         var edits = new List<string[]>();
+        var namesForCreationUndo = NamesForBatchCreationUndo(lines);
+        List<ISch_Component>? creationsForUndo = null;
+        string? creationLibraryPath = null;
         string progressPath = Path.Combine(@"C:\Users\Public\altium_mcp", $"symbol-progress-{Guid.ParseExact(requestId, "N"):N}.txt");
         long progressAt = 0;
 
@@ -91,11 +94,23 @@ internal sealed partial class EditorCommands
         }
         finally
         {
-            try { File.Delete(progressPath); }
-            catch (IOException) { }
-            catch (UnauthorizedAccessException) { }
+            try
+            {
+                if (creationsForUndo is { Count: > 0 })
+                {
+                    if (FocusedSymbolBatchLibrary() is not { } journalTarget ||
+                        !SameSymbolLibrary(journalTarget.Document.GetFileName(), creationLibraryPath!))
+                        throw new InvalidOperationException("The schematic library changed before creation Undo registration.");
+                    RegisterCreatedSymbolsForUndo(journalTarget.Library, creationsForUndo);
+                }
+            }
+            finally
+            {
+                try { File.Delete(progressPath); }
+                catch (IOException) { }
+                catch (UnauthorizedAccessException) { }
+            }
         }
-
         if (FocusedSymbolBatchLibrary() is { } target)
         {
             if (edited != 0)
@@ -139,10 +154,26 @@ internal sealed partial class EditorCommands
                 if (description.Length != 0)
                     pins.Add("Description=" + description);
                 var spec = ParseExplicitSymbol(name, "New Component", partCount, pins, graphics);
+                if (namesForCreationUndo is not null && creationsForUndo is null)
+                {
+                    if (Symbols(destination.Library).Any(symbol => namesForCreationUndo.Contains(symbol.GetState_LibReference())))
+                        namesForCreationUndo = null;
+                    else
+                    {
+                        creationLibraryPath = destination.Document.GetFileName();
+                        creationsForUndo = [];
+                    }
+                }
+
+                // Applying a separate edit to a published symbol interrupts the creation journal.
+                if (creationsForUndo is not null && edits.Count != 0)
+                    spec = spec with { Description = SymbolField(edits[^1], 1) };
+
                 markNativeStarted();
-                CreateSymbolInLibrary(destination.Library, destination.Document, spec);
+                CreateSymbolInLibrary(destination.Library, destination.Document, spec,
+                    registerAfterActivation: creationsForUndo is null ? null : creationsForUndo.Add);
                 created++;
-                if (edits.Count == 0)
+                if (creationsForUndo is not null || edits.Count == 0)
                     return;
             }
 
@@ -170,6 +201,33 @@ internal sealed partial class EditorCommands
             }
             editsApplied |= edits.Count != 0 && (creating || component is not null);
         }
+    }
+
+    private static HashSet<string>? NamesForBatchCreationUndo(string[] lines)
+    {
+        var names = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        bool hasLibrary = false;
+        foreach (string line in lines)
+        {
+            string[] fields = line.Split('|', 3);
+            switch (fields[0].Trim().ToUpperInvariant())
+            {
+                case "LIBRARY":
+                    if (hasLibrary || names.Count != 0)
+                        return null;
+                    hasLibrary = true;
+                    break;
+                case "SYMBOL":
+                    string name = SymbolField(fields, 1).Trim();
+                    if (name.Length == 0 || !names.Add(name))
+                        return null;
+                    break;
+                case "END" when SymbolField(fields, 1).Trim().Length != 0:
+                case "EDITSYMBOL" or "COMMENT" or "SYMPARAM" or "PINPARAM" or "PINDESC" or "PINSYMBOL" or "PINFUNC":
+                    return null;
+            }
+        }
+        return names.Count == 0 ? null : names;
     }
 
     private (ISch_Lib Library, IServerDocument Document)? FocusedSymbolBatchLibrary()

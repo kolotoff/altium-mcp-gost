@@ -327,7 +327,7 @@ internal sealed partial class EditorCommands
         List<string> problems)
     {
         var server = SCH.GlobalVars.SchServer;
-        var process = client.GetProcessControl();
+        var process = GetSchematicLibraryProcessControl();
         var robot = server.GetState_RobotManager();
         var corner = SymbolBodyCorner(component);
         var pins = SchematicObjects(component, TObjectId.ePin).Cast<ISch_Pin>()

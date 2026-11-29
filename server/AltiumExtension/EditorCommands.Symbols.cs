@@ -655,7 +655,6 @@ internal sealed partial class EditorCommands
         ReferenceRules? referenceRules = null, Action<ISch_Component>? registerAfterActivation = null)
     {
         var server = SCH.GlobalVars.SchServer;
-        var process = registerAfterActivation is null ? client.GetProcessControl() : GetSymbolCreationProcessControl();
         var robot = server.GetState_RobotManager();
         var reference = referenceRules is null ? null : library.GetState_Current_SchComponent();
         var replaced = FindSymbolForCreationReplacement(library, spec.Name, referenceRules is not null);
@@ -674,22 +673,26 @@ internal sealed partial class EditorCommands
                 DrawExplicitSymbol(server, component, spec);
             AddSymbolFootprint(component, spec.Footprint);
 
-            process.PreProcess(library, "");
-            try
+            if (replaced is not null)
+                ReplaceSymbolInLibrary(library, replaced, component, GetSchematicLibraryProcessControl(), robot);
+            else
             {
-                if (replaced is not null)
-                    library.RemoveSchComponent(replaced);
-                publicationAttempted = true;
-                library.AddSchComponent(component);
-                if (registerAfterActivation is null)
-                    robot.SendMessage(library, SCHConstant.BroadCast, SCHConstant.SCHMPrimitiveRegistration, component);
+                var process = GetSchematicLibraryProcessControl();
+                process.PreProcess(library, "");
+                try
+                {
+                    publicationAttempted = true;
+                    library.AddSchComponent(component);
+                    if (registerAfterActivation is null)
+                        robot.SendMessage(library, SCHConstant.BroadCast, SCHConstant.SCHMPrimitiveRegistration, component);
+                }
+                finally
+                {
+                    process.PostProcess(library, "");
+                }
+                library.SetState_Current_SchComponent(component);
+                registerAfterActivation?.Invoke(component);
             }
-            finally
-            {
-                process.PostProcess(library, "");
-            }
-            library.SetState_Current_SchComponent(component);
-            registerAfterActivation?.Invoke(component);
             library.GraphicallyInvalidate();
             document.SetModified(true);
         }
@@ -704,12 +707,108 @@ internal sealed partial class EditorCommands
         }
     }
 
+    private static void ReplaceSymbolInLibrary(ISch_Lib library, ISch_Component target, ISch_Component source,
+        IProcessControl process, ISch_RobotManager robot)
+    {
+        var nativeLibrary = PcbNativeInterface<SCHInterfaces.ISchLib>(library);
+        var active = library.GetState_Current_SchComponent();
+        if (active is null || !SameSchematicObject(active, target))
+        {
+            library.SetState_Current_SchComponent(target);
+            active = library.GetState_Current_SchComponent();
+            if (active is null || !SameSchematicObject(active, target))
+                throw new InvalidOperationException("Altium did not activate the schematic symbol to replace.");
+        }
+        source.SetState_UniqueId(active.GetState_UniqueId());
+        var oldEditorItems = SymbolLibraryEditorItems(library);
+        // Reload reuses the visible Designator and Comment objects and changes their text in place.
+        var reusedEditorText = nativeLibrary.GetState_AlwaysShowCD()
+            ? oldEditorItems.Where(item => item.GetState_ObjectId() switch
+            {
+                TObjectId.eDesignator => source.GetState_SchDesignator()?.GetState_IsHidden() == false,
+                TObjectId.eParameter when item is ISch_Parameter text &&
+                    string.Equals(text.GetState_Name(), "Comment", StringComparison.OrdinalIgnoreCase) =>
+                    source.GetState_SchComment()?.GetState_IsHidden() == false,
+                _ => false
+            }).ToArray()
+            : [];
+
+        process.PreProcess(library, "");
+        int textModificationsStarted = 0;
+        try
+        {
+            foreach (var item in reusedEditorText)
+            {
+                robot.SendMessage(item, SCHConstant.BroadCast, SCHConstant.SCHMBeginModify, SCHConstant.NoEventData);
+                textModificationsStarted++;
+            }
+            active.UpdatePart_PreProcess();
+            try
+            {
+                // Snapshot the catalog before removing pins can change its model maps.
+                foreach (var item in oldEditorItems)
+                {
+                    library.RemoveSchObject(item);
+                    if (!reusedEditorText.Contains(item))
+                        robot.SendMessage(library, SCHConstant.BroadCast, SCHConstant.SCHMPrimitiveRegistration, item);
+                }
+                active.FreeAllContainedObjects();
+                source.CopyTo(active);
+                // The public transfer pair clears the native Undo and Redo stacks.
+                nativeLibrary.ReloadObjectsInEditor();
+            }
+            finally
+            {
+                active.UpdatePart_PostProcess();
+            }
+            var newEditorItems = SymbolLibraryEditorItems(library);
+            if (reusedEditorText.Any(text => !newEditorItems.Any(item => SameNativeObject(item, text))))
+                throw new InvalidOperationException("Altium did not reattach the expected editor designator or comment.");
+            foreach (var item in newEditorItems)
+                if (!reusedEditorText.Any(text => SameNativeObject(item, text)))
+                    robot.SendMessage(library, SCHConstant.BroadCast, SCHConstant.SCHMPrimitiveRegistration, item);
+        }
+        finally
+        {
+            try
+            {
+                for (int index = 0; index < textModificationsStarted; index++)
+                    robot.SendMessage(reusedEditorText[index], SCHConstant.BroadCast, SCHConstant.SCHMEndModify, SCHConstant.NoEventData);
+            }
+            finally
+            {
+                process.PostProcess(library, "");
+            }
+        }
+    }
+
+    private static List<ISch_BasicContainer> SymbolLibraryEditorItems(ISch_Lib library)
+    {
+        var items = new List<ISch_BasicContainer>();
+        var iterator = library.SchIterator_Create()
+            ?? throw new InvalidOperationException("The schematic library editor primitives are unavailable.");
+        try
+        {
+            for (var item = iterator.FirstSchObject(); item is not null; item = iterator.NextSchObject())
+            {
+                if (item.GetState_ObjectId() != TObjectId.eSchComponent &&
+                    item.GetState_SchBasicContainer() is { } owner && SameSchematicObject(owner, library))
+                    items.Add(item);
+            }
+        }
+        finally
+        {
+            library.SchIterator_Destroy(ref iterator);
+        }
+        return items;
+    }
+
     private void RegisterCreatedSymbolsForUndo(ISch_Lib library, IReadOnlyList<ISch_Component> components)
     {
         // Register after activation so the new active symbol owns the Undo entry.
         var active = library.GetState_Current_SchComponent()
             ?? throw new InvalidOperationException("The created schematic symbol has no active editor symbol.");
-        var process = GetSymbolCreationProcessControl();
+        var process = GetSchematicLibraryProcessControl();
         var robot = SCH.GlobalVars.SchServer.GetState_RobotManager();
         process.PreProcess(library, "");
         try
@@ -731,8 +830,8 @@ internal sealed partial class EditorCommands
         }
     }
 
-    // Consecutive creation entries must use the schematic module's process controller.
-    private IProcessControl GetSymbolCreationProcessControl() =>
+    // Use the schematic module's controller for all SchLib edits so each Undo uses the active symbol.
+    private IProcessControl GetSchematicLibraryProcessControl() =>
         client.GetServerModuleByName("SCH")?.GetProcessControl() ?? client.GetProcessControl();
 
     private static void DrawExplicitSymbol(ISch_ServerInterface server, ISch_Component component, SymbolCreateSpec spec)

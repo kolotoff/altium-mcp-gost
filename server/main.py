@@ -801,7 +801,9 @@ class AltiumBridge:
             pending = self._pending.load()
             if pending is not None:
                 if pending.get("transport") == "managed":
-                    response = await self._managed.response(self.config.altium_exe_path, pending)
+                    response = self._pending.archived_response(pending["request_id"])
+                    if response is None or response.get("execution_state") == "unknown":
+                        response = await self._managed.response(self.config.altium_exe_path, pending)
                     if response is not None:
                         self._remember_managed_target(response)
                 else:
@@ -931,9 +933,6 @@ class AltiumBridge:
         data = response["result"]
         if data.get("needs_routing_format") is not True or data.get("snapshot_id") != params["snapshot_id"]:
             raise ValueError("The managed extension did not stage the exact native inventory")
-        endpoint = await self._managed.endpoint(self.config.altium_exe_path)
-        if endpoint is None or any(getattr(endpoint, field) != value for field, value in receipt["owner"].items()):
-            raise ValueError("The original managed Altium instance is unavailable")
 
         status_path = directory / "operation-status.json"
         status = json.loads(read_altium_text(status_path))
@@ -948,6 +947,9 @@ class AltiumBridge:
             format_id = self._inventory_format_id(directory, params["snapshot_id"])
             formatted = self._completed_inventory_formatter(params, format_id)
             if formatted is None or not formatted.get("success"):
+                endpoint = await self._managed.endpoint(self.config.altium_exe_path)
+                if endpoint is None or any(getattr(endpoint, field) != value for field, value in receipt["owner"].items()):
+                    raise ValueError("The original managed Altium instance is unavailable")
                 formatted = await self._execute_command_locked(
                     "pcb_routing", {**receipt["params"], "operation": "format_managed_inventory"}, timeout)
             if not formatted.get("success"):
@@ -1121,7 +1123,25 @@ class AltiumBridge:
         self._pending.archive(receipt, response)
         logger.info("Managed Altium SDK command %s (request_id=%s, pid=%s, build=%s)",
                     managed_command, request_id, endpoint.pid, endpoint.build)
+        if command in ("query_objects", "which_rule") and not response["success"]:
+            response = await self._complete_query_selection(response, timeout)
         return response
+
+    async def _complete_query_selection(self, response: dict, timeout: float) -> dict:
+        result = response.get("result")
+        board = result.get("selection_restore_board") if isinstance(result, dict) else None
+        if not isinstance(board, str) or not Path(board).is_absolute() or Path(board).suffix.lower() != ".pcbdoc":
+            return response
+
+        # The query terminated. Restore its saved selection in the same backend,
+        # with ownership still held and without re-evaluating the expression.
+        restored = await self._try_managed_locked("query_restore", {"board_path": board}, timeout)
+        outcome = restored.get("result") if restored is not None else None
+        if isinstance(outcome, dict) and outcome.get("restored") is True:
+            return {**response, "error": response["error"] + " Altium restored the selection on retry."}
+        if restored is not None and restored.get("execution_state") == "unknown":
+            return {**restored, "error": f"{response['error']} {restored['error']}"}
+        return {**response, "error": response["error"] + " The next query on this PCB will retry restoration."}
 
     async def _watch_managed_start(self, endpoint, request_id: str, watcher):
         while not await self._managed.native_started(endpoint, request_id):
@@ -3820,12 +3840,14 @@ async def create_symbols_batch(ctx: Context, spec_file: str) -> str:
     else:
         response = await altium_bridge.execute_command("create_symbols_batch", {"spec_file": spec_file})
 
+    result = response.get("result", {})
+    if isinstance(result, dict) and result.get("success") is False and "created" in result:
+        return json.dumps(result, indent=2)
     if not response.get("success", False):
         error_msg = response.get("error", "Unknown error")
         logger.error(f"Error in batch symbol creation: {error_msg}")
         return json.dumps({"success": False, "error": f"Failed batch creation: {error_msg}"})
 
-    result = response.get("result", {})
     return json.dumps(result, indent=2) if not isinstance(result, str) else result
 
 @_tool(read_only=True)
@@ -4888,15 +4910,20 @@ async def _run_query(command: str, params: dict) -> Tuple[Optional[dict], str]:
     import pcb_query
 
     errors: list = []
-    result, error = await _bridge_json(command, params,
-                                       watcher=lambda abort: pcb_query.watch_errors(errors, abort, pid=_managed_watch_pid.get()))
+    response = await altium_bridge.execute_command(
+        command, params, watcher=lambda abort: pcb_query.watch_errors(errors, abort, pid=_managed_watch_pid.get()))
+    result, error = _decode_bridge_json(response)
     if errors and result is None:
-        # Stopped mid-query (or failed after a dialog): put the selection back
-        _, restore_error = await _bridge_json("query_restore", {"board_path": params.get("board_path", "")})
         message = "Altium could not evaluate the expression: " + errors[0]
-        if restore_error:
-            message += (f". The user's selection could not be restored ({restore_error}); "
-                        f"the next query call restores it")
+        if response.get("execution_state") in ("unknown", "inspect_pending_receipt"):
+            return None, f"{message}. {error}"
+        if response.get("aborted") or (EXCHANGE_DIR / "query_selection.txt").is_file():
+            _, restore_error = await _bridge_json("query_restore", {"board_path": params.get("board_path", "")})
+            if restore_error:
+                message += (f". The user's selection could not be restored ({restore_error}); "
+                            f"the next query call will retry it")
+        elif isinstance(response.get("result"), dict) and "selection_restore_board" in response["result"]:
+            message += f". {error}"
         return None, message
     if errors:
         return None, "Altium could not read the expression: " + "; ".join(errors)
@@ -6558,6 +6585,9 @@ async def route_connections(ctx: Context, designators: list = None, nets: list =
                                                    max_connections=100000, board_path=board_path))
     if not un.get("success"):
         return json.dumps(un)
+    # Keep all native phases on the board that supplied the connections.
+    if not board_path and Path(un.get("board") or "").is_absolute():
+        board_path = un["board"]
     conns = [c for c in un["connections"] if include_leaving or c["inside"] or (not designators and area is None)]
     conns.sort(key=lambda c: c["length"])
     conns = conns[:max(0, int(max_connections))]
@@ -6740,6 +6770,8 @@ async def fanout_pads(ctx: Context, designators: list, nets: list = None, pads: 
                                       board_path=board_path))
     if not lay.get("success"):
         return json.dumps(lay)
+    if not board_path and Path(lay.get("board") or "").is_absolute():
+        board_path = lay["board"]
     want_nets = {n.upper() for n in (nets or [])}
     want_pads = {str(p).upper() for p in (pads or [])}
     upper = {n.upper() for n in names}
@@ -9080,6 +9112,10 @@ async def _bridge_json(command: str, params: dict, timeout: Optional[float] = No
     if watcher is not None:
         options["watcher"] = watcher
     response = await altium_bridge.execute_command(command, params, **options)
+    return _decode_bridge_json(response)
+
+
+def _decode_bridge_json(response: dict) -> Tuple[Optional[dict], str]:
     if not response.get("success", False):
         return None, response.get("error", "unknown error")
     result = response.get("result", {})

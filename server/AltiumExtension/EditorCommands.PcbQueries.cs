@@ -160,7 +160,10 @@ internal sealed partial class EditorCommands
         if (!savedQuerySelections.TryGetValue(path, out var saved))
             return Success(new { success = true, restored = false });
         if (!SameNativeObject(board, saved.Board))
-            return QueryRecoveryError(path, "The saved selection belongs to a different editor instance");
+        {
+            savedQuerySelections.Remove(path);
+            return Success(new { success = true, restored = false });
+        }
 
         markNativeStarted();
         try
@@ -182,15 +185,19 @@ internal sealed partial class EditorCommands
         if (savedQuerySelections.TryGetValue(path, out var prior))
         {
             if (!SameNativeObject(board, prior.Board))
-                return QueryRecoveryError(path, "The saved selection belongs to a different editor instance");
-            markNativeStarted();
-            try
+                // Reopening the PCB invalidates the old editor's selection.
+                savedQuerySelections.Remove(path);
+            else
             {
-                RestoreNativeQuerySelection(path, prior, view);
-            }
-            catch (Exception error)
-            {
-                return QueryRecoveryError(path, error.Message);
+                markNativeStarted();
+                try
+                {
+                    RestoreNativeQuerySelection(path, prior, view);
+                }
+                catch (Exception error)
+                {
+                    return QueryRecoveryError(path, error.Message);
+                }
             }
         }
 
@@ -230,7 +237,8 @@ internal sealed partial class EditorCommands
     }
 
     private static EditorReply QueryRecoveryError(string path, string detail) =>
-        Error($"Could not restore and verify the PCB query selection on {path}. {detail}", uncertain: true);
+        new(false, Result: new { selection_restore_board = path },
+            Error: $"Could not restore and verify the PCB query selection on {path}. {detail}");
 
     private IServerDocumentView QueryView(string expectedPath)
     {

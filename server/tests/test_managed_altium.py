@@ -13,7 +13,7 @@ import pywintypes
 import win32event
 import win32file
 import win32pipe
-from winerror import ERROR_PIPE_CONNECTED
+from winerror import ERROR_PIPE_BUSY, ERROR_PIPE_CONNECTED
 
 from server.managed_altium import (
     ManagedAltium, ManagedEndpoint, ManagedOutcomeUnknown, _exchange, _read_frame, _request, _wait_io, _write_frame,
@@ -72,6 +72,22 @@ class ManagedPipeTests(unittest.TestCase):
         self.assertEqual(self.round_trip("a" * 32, lambda: journal.append(True)),
                          ("terminal", {"success": True, "result": "Вывод"}))
         self.assertEqual(journal, [True])
+
+    def test_pipe_rearm_race_is_retried_before_journaling(self):
+        journal = []
+        open_pipe = win32file.CreateFile
+
+        def connect(*args):
+            if not journal:
+                journal.append("busy")
+                raise pywintypes.error(ERROR_PIPE_BUSY, "CreateFile", "All pipe instances are busy")
+            journal.append("connected")
+            return open_pipe(*args)
+
+        with patch("server.managed_altium.win32file.CreateFile", side_effect=connect):
+            self.assertEqual(self.round_trip("a" * 32, lambda: journal.append("receipt")),
+                             ("terminal", {"success": True, "result": "Вывод"}))
+        self.assertEqual(journal, ["busy", "connected", "receipt"])
 
     def test_wrong_id_after_send_is_unknown(self):
         with self.assertRaises(ManagedOutcomeUnknown):

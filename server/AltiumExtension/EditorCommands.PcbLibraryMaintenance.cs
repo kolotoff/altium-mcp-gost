@@ -102,9 +102,9 @@ internal sealed partial class EditorCommands
             "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_CONVERT" or "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_CLEANUP" or
             "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_REBUILD_SOURCE" => fields.Length == 1,
         "SAVE_DOCUMENT" or "SAVE_DOCUMENT_CONFIRMED" or "PCB_LIB_DESCRIPTION_DUMP" or "PCB_LIB_STATS_DUMP" or
-            "PCB_LIB_BATCH_CREATE" or "PCB_LIB_CLEAN_PADS_OVERLAY" => true,
+            "PCB_LIB_BATCH_CREATE" or "PCB_LIB_CLEAN_PADS_OVERLAY" or "3D_BODY_BATCH_IMPORT" => true,
         "FOOTPRINT_PRIMITIVE_DUMP" or "PCB_LIB_OPEN" or "SCH_LIB_SET_FOOTPRINT_LIBRARY" or "3D_BODY_EDITOR_DELETE" or
-            "3D_BODY_BATCH_IMPORT" or "3D_BODY_BATCH_SET_PLACEMENT" or "3D_BODY_BATCH_SET_IDENTIFIER" or
+            "3D_BODY_BATCH_SET_PLACEMENT" or "3D_BODY_BATCH_SET_IDENTIFIER" or
             "3D_BODY_PARAMS_DUMP" or "3D_BODY_FIX_ORIGIN_OFFSET" => fields.Length >= 2 && fields[1].Length != 0,
         "3D_BODY_SET_IDENTIFIER" or "PCB_LIB_SET_DESCRIPTION" => fields.Length >= 3 && fields[1].Length != 0 && fields[2].Length != 0,
         "3D_BODY_SET_HEIGHTS" => fields.Length >= 4 && fields[1].Length != 0,
@@ -156,7 +156,7 @@ internal sealed partial class EditorCommands
             "3D_BODY_BATCH_SET_IDENTIFIER" or "3D_BODY_BATCH_SET_PLACEMENT" => fields.Length == 2 && fields[1].Length != 0,
             "3D_BODY_SET_PLACEMENT" => fields.Length >= 10 && fields[1].Length != 0,
             "3D_BODY_IMPORT" => fields.Length >= 11 && fields[1].Length != 0 && fields[2].Length != 0,
-            "3D_BODY_BATCH_IMPORT" => fields.Length >= 2 && fields[1].Length != 0,
+            "3D_BODY_BATCH_IMPORT" => true,
             "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM" or "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_PREPARE" or
                 "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_CONVERT" or "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_CLEANUP" or
                 "PCB_LIB_JOIN_SELECTED_PADS_CUSTOM_REBUILD_SOURCE" => fields.Length == 1,
@@ -211,8 +211,9 @@ internal sealed partial class EditorCommands
             "3D_BODY_BATCH_SET_PLACEMENT" => SetLibraryBodyBatch(target, fields[1], identifiers: false, markNativeStarted),
             "3D_BODY_SET_PLACEMENT" => SetLibraryBodyPlacement(target, fields[1], ParseLibraryBodyPlacement(fields, 2), markNativeStarted),
             "3D_BODY_IMPORT" => ImportLibraryBody(target, fields[1], fields[2], ParseLibraryBodyPlacement(fields, 3), markNativeStarted),
-            "3D_BODY_BATCH_IMPORT" => ImportLibraryBodyBatch(target, fields[1], fields.Length == 2 ||
-                !string.Equals(fields[2], "FALSE", StringComparison.OrdinalIgnoreCase), markNativeStarted),
+            "3D_BODY_BATCH_IMPORT" => ImportLibraryBodyBatch(target,
+                fields.ElementAtOrDefault(1) is { Length: > 0 } importPath ? importPath : Path.Combine(SilkExchangeDirectory, "pcblib_3d_body_import.txt"),
+                !string.Equals(fields.ElementAtOrDefault(2), "FALSE", StringComparison.OrdinalIgnoreCase), markNativeStarted),
             _ when command.StartsWith("PCB_LIB_JOIN_SELECTED_PADS_CUSTOM", StringComparison.Ordinal) =>
                 JoinLibraryCustomPad(target, command, markNativeStarted),
             _ => null

@@ -163,6 +163,58 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
                 patch.object(bridge, "_execute_command_locked", side_effect=fallback):
             self.assertEqual((await bridge.execute_command("pcb_routing", params))["result"], "script")
 
+    async def test_managed_archive_recovers_from_the_durable_reply_when_the_editor_is_gone(self):
+        bridge = main.AltiumBridge()
+        request_id = "a" * 32
+        receipt = {"request_id": request_id, "command": "focus_document", "transport": "managed"}
+        response = {"success": True, "request_id": request_id, "result": {"focused_document": "A.PcbDoc"}}
+        bridge._pending.write(receipt)
+        # Stop after writing the reply but before moving the pending receipt.
+        atomic_json(self.root / f"response-{request_id}.json", response)
+
+        sdk_status = AsyncMock(return_value=None)
+        with patch.object(bridge._managed, "response", new=sdk_status), \
+                patch.object(bridge, "_execute_command_locked", new=AsyncMock(return_value={"success": True})):
+            self.assertTrue((await bridge.inspect_command_status())["terminal_response_available"])
+            self.assertTrue((await bridge.execute_command("list_open_documents", {}))["success"])
+        self.assertIsNone(bridge._pending.load())
+        self.assertEqual(bridge._pending.archived_response(request_id), response)
+        self.assertTrue((self.root / f"completed-{request_id}.json").is_file())
+        sdk_status.assert_not_awaited()
+
+    async def test_managed_query_retries_only_selection_restoration_under_the_owner(self):
+        bridge = main.AltiumBridge()
+        bridge._managed_enabled = True
+        bridge.config.script_path = str(main.DEFAULT_SCRIPT_PATH)
+        endpoint = ManagedEndpoint(42, "b" * 32, "test-build", "26.11", frozenset({"query_objects", "query_restore"}))
+        board = str(self.root / "Exact.PcbDoc")
+        query_id = None
+
+        async def execute(_endpoint, request_id, command, params, _timeout, before_send):
+            nonlocal query_id
+            self.assertTrue(bridge._command_lock.locked())
+            self.assertIsNone(bridge._pending.load())
+            before_send()
+            if command == "query_objects":
+                query_id = request_id
+                return "terminal", {"success": False, "error": "Selection verification failed.",
+                                    "result": {"selection_restore_board": board}}
+            self.assertEqual(command, "query_restore")
+            self.assertEqual(params["board_path"], board)
+            self.assertTrue((self.root / f"completed-{query_id}.json").is_file())
+            return "terminal", {"success": True, "result": {"restored": True}}
+
+        with patch.object(bridge._managed, "endpoint", new=AsyncMock(return_value=endpoint)), \
+                patch.object(bridge._managed, "execute", side_effect=execute) as managed, \
+                patch.object(bridge, "_execute_command_locked", new=AsyncMock()) as script:
+            result = await bridge.execute_command("query_objects", {"expr_mm": "IsComponent"})
+        self.assertFalse(result["success"])
+        self.assertEqual(result["request_id"], query_id)
+        self.assertIn("restored the selection on retry", result["error"])
+        self.assertIsNone(bridge._pending.load())
+        self.assertEqual(managed.await_count, 2)
+        script.assert_not_awaited()
+
     async def test_watched_managed_timeout_keeps_receipt_and_ignores_resident_response(self):
         bridge = main.AltiumBridge()
         bridge._managed_enabled = True
@@ -356,7 +408,7 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         status = json.loads(status_path.read_text(encoding="utf-8-sig"))
         self.assertEqual((status["phase"], status["format_request_id"]), ("complete", format_id))
 
-    async def test_late_formatter_reply_publishes_without_reformatting(self):
+    async def test_late_formatter_reply_publishes_without_the_original_editor(self):
         bridge = main.AltiumBridge()
         self.stage_inventory_tables(self.root)
         capture_id, format_id = "a" * 32, "b" * 32
@@ -374,12 +426,14 @@ class TransportTests(unittest.IsolatedAsyncioTestCase):
         atomic_json(self.response, {"success": True, "request_id": format_id,
                                     "result": {"formatted": True, "snapshot_id": params["snapshot_id"]}})
         inventory = {"board": {"board_file": params["expected_board"], "snapshot_id": params["snapshot_id"]}}
-        with patch.object(bridge._managed, "endpoint", new=AsyncMock(return_value=endpoint)), \
+        probe = AsyncMock(return_value=None)
+        with patch.object(bridge._managed, "endpoint", new=probe), \
                 patch.object(bridge, "_execute_command_locked", new=AsyncMock()) as script, \
                 patch.object(main.routing_audit, "read_inventory", return_value=inventory):
             async with bridge.exclusive_execution(bridge_script=True) as problem:
                 self.assertIsNone(problem)
             script.assert_not_awaited()
+        probe.assert_not_awaited()
         self.assertEqual(bridge.command_status(), {"pending": False})
         self.assertEqual(json.loads(status_path.read_text(encoding="utf-8-sig"))["format_request_id"], format_id)
         self.assertEqual((self.root / "vias.tsv").read_bytes(), (self.root / "native-inventory" / "vias.tsv").read_bytes())

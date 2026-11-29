@@ -255,9 +255,7 @@ internal sealed class BridgePipe(Control dispatcher, IEditorDispatch commands)
         }
         catch (Exception error) when (error is IOException or JsonException or NotSupportedException or ArgumentException)
         {
-            // The editor may already have completed, so this is a terminal error.
-            reply = Terminal(request.RequestId, new EditorReply(false, Error: "Managed bridge could not encode the Altium response",
-                ExecutionState: owned.Mutating ? "unknown" : null));
+            reply = reply with { Result = EncodingFailure(reply.Result) };
             frame = Encode(reply);
         }
         long encodeEnd = Stopwatch.GetTimestamp();
@@ -322,7 +320,18 @@ internal sealed class BridgePipe(Control dispatcher, IEditorDispatch commands)
     private static Reply Terminal(string? id, object result) => new(ProtocolVersion, id, "terminal", result);
     private static Reply Refused(string? id, string message) => new(ProtocolVersion, id, "not_started", new EditorReply(false, Error: message));
 
-    private static byte[] Encode(Reply reply, int limit = ResponseLimit)
+    private static EditorReply EncodingFailure(object result)
+    {
+        const string message = "The managed editor returned a response that the bridge could not encode";
+        // Encoding happens after the command returns. Preserve any uncertainty
+        // reported by the editor without treating a lost payload as a lost outcome.
+        return result is EditorReply reply
+            ? reply with { Success = false, Result = null,
+                Error = reply.Success ? $"The managed editor completed the command. {message}" : message }
+            : new(false, Error: message);
+    }
+
+    private static byte[] Encode(Reply reply, int limit = ResponseLimit - 1)
     {
         // Keep space in the limit for a status request's enclosing envelope.
         using var destination = new BoundedReplyStream(limit);

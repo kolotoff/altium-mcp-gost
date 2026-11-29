@@ -106,30 +106,37 @@ class PendingCommand:
     def discard(self) -> None:
         self.path.unlink(missing_ok=True)
 
-    def response(self, request_id: str, *, legacy: bool = False) -> dict | None:
-        paths = [self.directory / "response.json"]
-        if legacy:
-            paths.append(self.directory / f"response-{request_id}.json")
-        for path in paths:
-            try:
-                value = json.loads(read_altium_text(path), strict=False)
-            except (OSError, UnicodeError, json.JSONDecodeError):
-                continue
-            if (
-                isinstance(value, dict)
-                and isinstance(value.get("success"), bool)
-                and value.get("request_id") == request_id
-            ):
-                return value
+    @staticmethod
+    def _read_response(path: Path, request_id: str) -> dict | None:
+        try:
+            value = json.loads(read_altium_text(path), strict=False)
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return None
+        if (isinstance(value, dict) and isinstance(value.get("success"), bool)
+                and value.get("request_id") == request_id):
+            return value
         return None
+
+    def archived_response(self, request_id: str) -> dict | None:
+        """Read a reply already recorded for this request, even if archiving stopped."""
+        return self._read_response(self.directory / f"response-{request_id}.json", request_id)
+
+    def response(self, request_id: str, *, legacy: bool = False) -> dict | None:
+        value = self._read_response(self.directory / "response.json", request_id)
+        return self.archived_response(request_id) if value is None and legacy else value
 
     def status(self) -> dict:
         receipt = self.load()
         if receipt is None:
             return {"pending": False}
+        request_id = receipt["request_id"]
+        if receipt.get("transport") == "managed":
+            response = self.archived_response(request_id)
+            available = response is not None and response.get("execution_state") != "unknown"
+        else:
+            available = self.response(request_id, legacy=True) is not None
         return {
             **receipt,
             "pending": True,
-            "terminal_response_available": receipt.get("transport") != "managed"
-            and self.response(receipt["request_id"], legacy=True) is not None,
+            "terminal_response_available": available,
         }

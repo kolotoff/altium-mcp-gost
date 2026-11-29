@@ -59,7 +59,7 @@ internal sealed partial class EditorCommands
                         string path = SymbolField(fields, 1).Trim();
                         // The pending symbol is flushed by the next header or END, on the new target.
                         if (!FocusSymbolBatchLibrary(path, markNativeStarted))
-                            return Error($"Could not open and focus {path} - nothing was created or edited");
+                            return BatchFailure($"Could not open and focus {path}");
                         break;
                     case "SYMBOL" or "EDITSYMBOL" or "END":
                         Flush();
@@ -90,7 +90,7 @@ internal sealed partial class EditorCommands
         }
         catch (SymbolRecordException failure)
         {
-            return Error($"Exception during script execution: create_symbols_batch: {failure.Message}");
+            return BatchFailure($"Exception during script execution: create_symbols_batch: {failure.Message}");
         }
         finally
         {
@@ -113,11 +113,6 @@ internal sealed partial class EditorCommands
         }
         if (FocusedSymbolBatchLibrary() is { } target)
         {
-            if (edited != 0)
-            {
-                markNativeStarted();
-                target.Document.SetModified(true);
-            }
             if (editsApplied && !RestoreSymbolEditorPicture(target.Library))
             {
                 string currentName = target.Library.GetState_Current_SchComponent()?.GetState_LibReference() ?? "";
@@ -126,6 +121,10 @@ internal sealed partial class EditorCommands
             }
         }
         return Success(new { created, edited, failed, problems });
+
+        EditorReply BatchFailure(string error) => created == 0 && edited == 0
+            ? Error(error)
+            : Success(new { success = false, error, created, edited, failed, problems });
 
         void ReportProgress()
         {
@@ -191,13 +190,16 @@ internal sealed partial class EditorCommands
             }
             else
             {
-                if (!creating)
-                    edited++;
                 if (edits.Count != 0)
                 {
+                    var parsed = edits.Select(fields => ReadSymbolEdit(fields, name, problems)).OfType<SymbolEdit>().ToArray();
                     markNativeStarted();
-                    ApplySymbolEditRecords(target!.Value.Library, component, edits, problems);
+                    var destination = target!.Value;
+                    try { ApplySymbolEditRecords(destination.Library, component, parsed, problems); }
+                    finally { destination.Document.SetModified(true); }
                 }
+                if (!creating)
+                    edited++;
             }
             editsApplied |= edits.Count != 0 && (creating || component is not null);
         }
@@ -321,7 +323,7 @@ internal sealed partial class EditorCommands
             Position: position, Justification: justification, FontName: font, FontSize: size);
     }
 
-    private void ApplySymbolEditRecords(ISch_Lib library, ISch_Component component, List<string[]> records,
+    private void ApplySymbolEditRecords(ISch_Lib library, ISch_Component component, SymbolEdit[] edits,
         List<string> problems)
     {
         var server = SCH.GlobalVars.SchServer;
@@ -339,10 +341,8 @@ internal sealed partial class EditorCommands
             // The SchLib catalog needs the component transaction to register native Undo.
             component.UpdatePart_PreProcess();
             updating = true;
-            foreach (var fields in records)
+            foreach (var edit in edits)
             {
-                if (ReadSymbolEdit(fields, name, problems) is not { } edit)
-                    continue;
                 switch (edit.Kind)
                 {
                     case "COMMENT":

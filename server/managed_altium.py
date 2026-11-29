@@ -16,7 +16,7 @@ import pywintypes
 import win32event
 import win32file
 import win32pipe
-from winerror import ERROR_IO_PENDING
+from winerror import ERROR_IO_PENDING, ERROR_PIPE_BUSY
 
 from . import win_processes
 
@@ -25,6 +25,7 @@ PROTOCOL = 1
 MAX_REQUEST = 1024 * 1024
 MAX_RESPONSE = 64 * 1024 * 1024
 PROBE_TIMEOUT = 0.5
+PIPE_REARM_WAIT_MS = 100
 SECURITY_SQOS_PRESENT = 0x00100000
 
 
@@ -108,6 +109,27 @@ def _write_frame(handle, frame: bytes, deadline: float) -> None:
         operation.hEvent.Close()
 
 
+def _open_pipe(pid: int):
+    path = rf"\\.\pipe\altium-mcp-sdk-{pid}"
+    for last_attempt in (False, True):
+        try:
+            return win32file.CreateFile(
+                path, win32file.GENERIC_READ | win32file.GENERIC_WRITE,
+                0, None, win32file.OPEN_EXISTING,
+                win32file.FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT
+                | win32file.SECURITY_IDENTIFICATION, None,
+            )
+        except pywintypes.error as error:
+            if last_attempt or error.winerror != ERROR_PIPE_BUSY:
+                return None
+        # A connected instance can answer before the next listener is ready.
+        # Wait before journaling or sending a request.
+        try:
+            win32pipe.WaitNamedPipe(path, PIPE_REARM_WAIT_MS)
+        except pywintypes.error:
+            return None
+
+
 def _exchange(pid: int, request: dict, timeout: float, before_send=None,
               heartbeat: Callable[[], int | None] | None = None,
               max_timeout: float | None = None) -> tuple[str, dict] | None:
@@ -117,15 +139,8 @@ def _exchange(pid: int, request: dict, timeout: float, before_send=None,
         return None
     if len(frame) > MAX_REQUEST:
         return None
-    try:
-        handle = win32file.CreateFile(
-            rf"\\.\pipe\altium-mcp-sdk-{pid}",
-            win32file.GENERIC_READ | win32file.GENERIC_WRITE,
-            0, None, win32file.OPEN_EXISTING,
-            win32file.FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT
-            | win32file.SECURITY_IDENTIFICATION, None,
-        )
-    except pywintypes.error:
+    handle = _open_pipe(pid)
+    if handle is None:
         return None
     try:
         try:

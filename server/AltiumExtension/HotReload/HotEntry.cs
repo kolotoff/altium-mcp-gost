@@ -1,3 +1,4 @@
+using System.IO;
 using System.Text.Json;
 
 namespace AltiumMcpSdk;
@@ -23,12 +24,25 @@ public static class HotEntry
             throw new InvalidOperationException("Run editor commands through the correlated Altium MCP bridge.");
         var execution = dispatch.Invoke(command, request.Parameters, request.RequestId, request.Entered, request.MarkNativeStarted);
         // Keep the stable receipt store free of implementation objects and serializer metadata.
-        object result = execution.Result switch
+        object result;
+        try
         {
-            EditorReply { Result: { } payload } reply => reply with { Result = Snapshot(payload) },
-            EditorReply reply => reply,
-            _ => Snapshot(execution.Result)
-        };
+            result = execution.Result switch
+            {
+                EditorReply { Result: { } payload } reply => reply with { Result = Snapshot(payload) },
+                EditorReply reply => reply,
+                _ => Snapshot(execution.Result)
+            };
+        }
+        catch (Exception error) when (error is IOException or JsonException or NotSupportedException or ArgumentException)
+        {
+            // The implementation can reload against an already installed bootstrap.
+            const string message = "The managed editor returned a response that the bridge could not encode";
+            result = execution.Result is EditorReply reply
+                ? reply with { Success = false, Result = null,
+                    Error = reply.Success ? $"The managed editor completed the command. {message}" : message }
+                : new EditorReply(false, Error: message);
+        }
         request.Execution = execution with { Result = result };
         return "";
     }

@@ -195,6 +195,7 @@ class RouteConnectionsToolTest(unittest.IsolatedAsyncioTestCase):
     async def test_tool_does_not_route_on_a_layer_seen_only_in_the_layout(self):
         import main
 
+        board_path = "D:/sandbox/Exact.PcbDoc"
         start, end = [0, 0], [25, 0]
         connections = [{
             "net": "SIGNAL", "from": start, "to": end, "from_layer": TOP, "to_layer": TOP,
@@ -205,15 +206,17 @@ class RouteConnectionsToolTest(unittest.IsolatedAsyncioTestCase):
             {"layer": BOT, "net": "WALL", "width": 4, "start": [50, 50], "end": [55, 50]},
         ]}
         with (patch.object(main, "get_unrouted_connections", new=AsyncMock(return_value=json.dumps(
-                  {"success": True, "connections": connections}))),
+                  {"success": True, "connections": connections, "board": board_path}))),
               patch.object(main, "get_layout", new=AsyncMock(return_value=json.dumps(layout))) as get_layout,
-              patch.object(main, "_net_rules", new=AsyncMock(return_value={"SIGNAL": {"paired": False}}))):
+              patch.object(main, "_net_rules", new=AsyncMock(return_value={"SIGNAL": {"paired": False}})) as rules):
             reply = json.loads(await main.route_connections(
                 None, nets=["SIGNAL"], layers=[TOP], grid_mils=10, dry_run=True,
             ))
         self.assertTrue(reply["success"])
         self.assertEqual((reply["routed"], reply["track_list"], reply["via_list"]), (0, [], []))
         self.assertTrue(get_layout.await_args.kwargs["include_component_copper"])
+        self.assertEqual(get_layout.await_args.kwargs["board_path"], board_path)
+        rules.assert_awaited_once_with({"SIGNAL"}, TOP, board_path)
 
 
 if __name__ == "__main__":

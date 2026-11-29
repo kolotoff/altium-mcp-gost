@@ -951,8 +951,10 @@ internal sealed partial class EditorCommands
         internal string Token(int index) => Field(index).Trim();
         internal int Integer(int index) => int.Parse(Token(index), NumberStyles.Integer, CultureInfo.InvariantCulture);
         internal double Number(int index) => ParseLibraryNumber(Token(index));
-        internal int Coord(int index)
+        internal int Coord(int index, bool optional = false)
         {
+            if (optional && Token(index).Length == 0)
+                return 0;
             double mils = Number(index);
             if (mils < int.MinValue / 10000.0 || mils > int.MaxValue / 10000.0)
                 throw new ArgumentOutOfRangeException(nameof(index), "A PcbLib coordinate exceeds Altium's range.");
@@ -1374,7 +1376,7 @@ internal sealed partial class EditorCommands
         }
         var layer = LibraryBatchLayer(row.Token(2));
         double rotationX = row.Number(3), rotationY = row.Number(4), rotationZ = row.Number(5);
-        int z = row.Coord(6), x = row.Coord(7), y = row.Coord(8);
+        int z = row.Coord(6), x = row.Coord(7, optional: true), y = row.Coord(8, optional: true);
         if (shown)
         {
             x = checked(x + target.Board.GetState_XOrigin());

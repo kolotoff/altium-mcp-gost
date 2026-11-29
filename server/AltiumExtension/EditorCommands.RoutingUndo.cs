@@ -6,7 +6,7 @@ namespace AltiumMcpSdk;
 
 internal sealed partial class EditorCommands
 {
-    private object UndoGuardedRouting(JsonElement parameters, string requestId)
+    private object UndoGuardedRouting(JsonElement parameters, string requestId, Action markNativeStarted)
     {
         string expected = StringParameter(parameters, "expected_board");
         string directory = GuardedOperationDirectory(parameters, expected);
@@ -14,12 +14,13 @@ internal sealed partial class EditorCommands
         if (!Guid.TryParseExact(snapshotId, "N", out _))
             throw new CommandUnavailable("The guarded Undo requires a valid snapshot ID");
         var server = PCB.GlobalVars.PCBServer ?? throw new CommandUnavailable("The PCB editor is unavailable");
-        var floats = ReadGuardedFloatValues(directory);
         var receipt = new RoutingBatchReceipt(directory, requestId);
 
         return ExecuteGuardedInspection(receipt, () =>
         {
+            var floats = ReadGuardedFloatValues(directory);
             var board = GuardedInspectionBoard(server, expected);
+            markNativeStarted();
             receipt.Status("started", 0);
             CheckRoutingBaseline(board, directory, floats);
 
@@ -37,18 +38,7 @@ internal sealed partial class EditorCommands
                 receipt.CompletedRows++;
             }
 
-            try
-            {
-                ExportRoutingInventory(board, directory, snapshotId, floats);
-            }
-            catch (MissingRoutingFloatValue)
-            {
-                // Keep the exact post-Undo state before the editor can change again.
-                ExportRoutingInventory(board, directory, snapshotId, ProvisionalRoutingFloatValues(snapshotId));
-                receipt.Status("native_undo_complete_inventory_pending", steps);
-                return Success(new { undo_requested = steps, saved = false, snapshot_id = snapshotId, needs_routing_format = true });
-            }
-
+            ExportRoutingInventory(board, directory, snapshotId);
             receipt.Status("complete_compare_restoration_required", steps);
             return Success(new { undo_requested = steps, saved = false });
         });

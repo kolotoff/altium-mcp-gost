@@ -46,7 +46,7 @@ internal sealed partial class EditorCommands
         internal (int Count, IPCB_Primitive? Primitive) Find(RoutingKey key) => matches[key];
     }
 
-    private object ApplyGuardedRoutingBatch(JsonElement parameters, string requestId)
+    private object ApplyGuardedRoutingBatch(JsonElement parameters, string requestId, Action markNativeStarted)
     {
         string directory = StringParameter(parameters, "operation_directory");
         string expectedBoard = StringParameter(parameters, "expected_board");
@@ -57,16 +57,6 @@ internal sealed partial class EditorCommands
 
         var server = PCB.GlobalVars.PCBServer
             ?? throw new CommandUnavailable("The PCB editor is unavailable");
-        RoutingFloatValues floatValues;
-        try
-        {
-            RequireSupportedRoutingCollation(directory);
-            floatValues = RoutingFloatValues.Read(directory);
-        }
-        catch (Exception error) when (error is IOException or UnauthorizedAccessException or DecoderFallbackException)
-        {
-            throw new CommandUnavailable("The managed bridge requires the staged PCB signature and floating-point values");
-        }
         var receipt = new RoutingBatchReceipt(directory, requestId);
         var rows = new List<RoutingRow>();
         bool groupUndo = RoutingFlag(parameters, "undo_group");
@@ -74,6 +64,7 @@ internal sealed partial class EditorCommands
 
         try
         {
+            var floatValues = ReadGuardedFloatValues(directory);
             var board = server.GetCurrentPCBBoard();
             if (board is null)
                 throw new RoutingBatchRejected("Activate the exact requested PCB first.");
@@ -82,6 +73,7 @@ internal sealed partial class EditorCommands
                 throw new RoutingBatchRejected("Activate the exact requested PCB first. PCB full-path mismatch.");
             RequireExactRoutingView(server, path);
             boardPath = path;
+            markNativeStarted();
             receipt.Status("started", 0);
 
             var matches = new RoutingMatches();
@@ -92,7 +84,7 @@ internal sealed partial class EditorCommands
                 PrepareRoutingCandidates(board, server, receipt, rows, matches, allowViaInPad));
             receipt.Measure("baseline_recheck_ms", () => CheckRoutingBaseline(board, directory, floatValues));
             receipt.Measure("mutation_ms", () => MutateRoutingBatch(board, server, path, receipt, rows, groupUndo));
-            receipt.Measure("post_edit_inventory_ms", () => ExportRoutingInventory(board, directory, snapshotId, floatValues));
+            receipt.Measure("post_edit_inventory_ms", () => ExportRoutingInventory(board, directory, snapshotId));
             receipt.Status("complete_native_drc_not_checked", rows.Count);
             board.ViewManager_FullUpdate();
 
@@ -202,28 +194,16 @@ internal sealed partial class EditorCommands
         {
             throw new RoutingBatchRejected(ChangedRoutingBaseline);
         }
+        // The resident filters obsolete context records after sorting. A tie
+        // can otherwise be reordered by a different partition point.
+        SortRoutingRows(signature);
         if (!baseline.Contains("routing-context-v1", StringComparer.OrdinalIgnoreCase))
             signature.RemoveAll(line => line.StartsWith("routing-", StringComparison.Ordinal));
         else if (!baseline.Any(line => line.StartsWith("routing-depths\t", StringComparison.Ordinal)))
             signature.RemoveAll(line => line.StartsWith("routing-depths\t", StringComparison.Ordinal));
 
-        signature.Sort(CompareRoutingRows);
         if (!signature.SequenceEqual(baseline, StringComparer.Ordinal))
             throw new RoutingBatchRejected(ChangedRoutingBaseline);
-    }
-
-    private static void RequireSupportedRoutingCollation(string directory)
-    {
-        // Different strings can compare as equal in TStringList's locale sort. Its
-        // ordering of those records is unspecified, so let the resident guard compare
-        // such a baseline before the managed handler starts or creates candidates.
-        string? previous = null;
-        foreach (string line in File.ReadLines(Path.Combine(directory, "baseline-signature.txt"), RoutingUtf8))
-        {
-            if (previous is not null && previous != line && CompareRoutingRows(previous, line) == 0)
-                throw new CommandUnavailable("The baseline has records that cannot be ordered exactly by the managed bridge");
-            previous = line;
-        }
     }
 
     private static void PrepareRoutingCandidates(IPCB_Board board, IPCB_ServerInterface server,

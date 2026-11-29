@@ -60,10 +60,10 @@ internal sealed partial class EditorCommands
         return Success(new { success = true, footprint_count = footprints.Length, footprints });
     }
 
-    private object ReadCompactPcbLibraryFootprint(JsonElement parameters) =>
-        ReadCompactPcbLibraryFootprint(StringParameter(parameters, "footprint_name"));
+    private object ReadCompactPcbLibraryFootprint(JsonElement parameters, Action markNativeStarted) =>
+        ReadCompactPcbLibraryFootprint(StringParameter(parameters, "footprint_name"), markNativeStarted);
 
-    private object ReadCompactPcbLibraryFootprint(string name)
+    private object ReadCompactPcbLibraryFootprint(string name, Action markNativeStarted)
     {
         if (name.Length == 0)
             return Error("No footprint_name provided.");
@@ -78,9 +78,10 @@ internal sealed partial class EditorCommands
         var angles = footprint.GroupIterator_Create();
         if (angles is not null && PcbLibraryPrimitives(footprint, angles)
                 .Where(item => item.GetState_ObjectID() is TObjectId.eArcObject or TObjectId.eTextObject)
-                .Any(NeedsResidentLibraryAngle))
-            throw new CommandUnavailable("The footprint needs exact DelphiScript formatting for its native angles.");
+                .Any(HasNonFiniteLibraryAngle))
+            throw new CommandUnavailable("The footprint contains a non-finite native angle.");
 
+        markNativeStarted();
         target.Library.SetState_CurrentComponent(footprint);
         var current = target.Library.GetState_CurrentComponent();
         if (current is null || !string.Equals(current.GetState_Pattern(), footprint.GetState_Pattern(), StringComparison.Ordinal))
@@ -128,8 +129,8 @@ internal sealed partial class EditorCommands
                     arcs.Add(new
                     {
                         layer, center_x_mm = LocalX(arc.GetState_CenterX()), center_y_mm = LocalY(arc.GetState_CenterY()),
-                        radius_mm = LibraryMm(arc.GetState_Radius()), start_angle_deg = LibraryNumber(arc.GetState_StartAngle()),
-                        end_angle_deg = LibraryNumber(arc.GetState_EndAngle()), line_width_mm = LibraryMm(arc.GetState_LineWidth())
+                        radius_mm = LibraryMm(arc.GetState_Radius()), start_angle_deg = ExactDelphiNumber(arc.GetState_StartAngle()),
+                        end_angle_deg = ExactDelphiNumber(arc.GetState_EndAngle()), line_width_mm = LibraryMm(arc.GetState_LineWidth())
                     });
                     break;
                 case TObjectId.eTextObject:
@@ -138,7 +139,7 @@ internal sealed partial class EditorCommands
                     {
                         text = text.GetState_Text(), layer, x_mm = LocalX(text.GetState_XLocation()),
                         y_mm = LocalY(text.GetState_YLocation()), size_mm = LibraryMm(text.GetState_Size()),
-                        width_mm = LibraryMm(text.GetState_Width()), rotation_deg = LibraryNumber(text.GetState_Rotation())
+                        width_mm = LibraryMm(text.GetState_Width()), rotation_deg = ExactDelphiNumber(text.GetState_Rotation())
                     });
                     break;
                 case TObjectId.eComponentBodyObject:
@@ -186,15 +187,14 @@ internal sealed partial class EditorCommands
     private static double LibraryNumber(double value) =>
         double.Parse(value.ToString("G15", CultureInfo.InvariantCulture), CultureInfo.InvariantCulture);
 
-    private static bool NeedsResidentLibraryAngle(IPCB_Primitive item)
+    private static bool HasNonFiniteLibraryAngle(IPCB_Primitive item)
     {
-        static bool NeedsResident(double value) => !double.IsFinite(value) || Math.Abs(value) > 360 || Math.Round(value, 6) != value;
         if (item.GetState_ObjectID() == TObjectId.eArcObject)
         {
             var arc = (IPCB_Arc)item;
-            return NeedsResident(arc.GetState_StartAngle()) || NeedsResident(arc.GetState_EndAngle());
+            return !double.IsFinite(arc.GetState_StartAngle()) || !double.IsFinite(arc.GetState_EndAngle());
         }
-        return NeedsResident(((IPCB_Text)item).GetState_Rotation());
+        return !double.IsFinite(((IPCB_Text)item).GetState_Rotation());
     }
 
     private sealed record PcbLibraryPad(string Name, double X, double Y, double Width, double Height, TShape Shape);
@@ -960,7 +960,7 @@ internal sealed partial class EditorCommands
         }
     }
 
-    private object CreatePcbLibraryFootprintsBatch(JsonElement parameters)
+    private object CreatePcbLibraryFootprintsBatch(JsonElement parameters, Action markNativeStarted)
     {
         string file = StringParameter(parameters, "spec_file");
         if (file.Length == 0)
@@ -968,72 +968,75 @@ internal sealed partial class EditorCommands
         if (!File.Exists(file))
             return Error($"Spec file not found: {file}");
 
-        byte[] encodingPrefix = new byte[4];
-        using (var source = File.OpenRead(file))
-            source.Read(encodingPrefix);
-        string[] lines;
-        try
-        {
-            lines = File.ReadAllLines(file, new UTF8Encoding(false, true));
-        }
-        catch (DecoderFallbackException)
-        {
-            throw new CommandUnavailable("The batch uses Altium's legacy text encoding.");
-        }
-        if (encodingPrefix[0] is not (0xEF or 0xFF or 0xFE) && lines.Any(line => line.Any(c => c > 127)))
-            throw new CommandUnavailable("A non-ASCII batch requires the original Altium text encoding without a BOM.");
+        string[] lines = ReadFootprintSpecLines(file);
 
         var specs = lines.Select((line, index) => (Fields: line.Split('|'), Line: index + 1))
             .Select(row => new LibraryBatchRecord(row.Line, LibraryKey(row.Fields[0]), row.Fields)).ToArray();
-        var libraries = specs.Where(row => row.Kind == "FPLIB").ToArray();
-        if (libraries.Length > 1 || libraries.Length == 1 && specs.Take(libraries[0].Line - 1).Any(row => row.Kind is "FOOTPRINT" or "EDITFOOTPRINT"))
-            throw new CommandUnavailable("This batch changes the target library after footprint processing has started.");
-
-        string path = libraries.SingleOrDefault()?.Token(1) ?? "";
-        if (libraries.Length != 0)
-        {
-            if (!File.Exists(path))
-                return Error($"Could not open and focus {path} - nothing was created");
-            if (!Path.IsPathFullyQualified(path) || !Path.GetExtension(path).Equals(".PcbLib", StringComparison.OrdinalIgnoreCase))
-                throw new CommandUnavailable("An explicit batch target must be an absolute .PcbLib path.");
-            var document = FindProjectEditor(path) ?? client.OpenDocument("PCBLIB", path);
-            if (document is null || !SamePcbLibraryPath(path, document.GetFileName()))
-                return Error($"Could not open and focus {path} - nothing was created", uncertain: document is not null);
-            client.ShowDocument(document);
-        }
-
-        ActivePcbLibrary? target;
-        try
-        {
-            target = CurrentPcbLibrary();
-        }
-        catch (CommandUnavailable error) when (path.Length != 0)
-        {
-            return Error(error.Message);
-        }
-        if (target is null || path.Length != 0 && !SamePcbLibraryPath(path, target.Board.GetState_FileName()))
-            return Error(path.Length != 0 ? $"Could not open and focus {path} - nothing was created" :
-                "No PCB library document is active");
-
-        var existing = new Dictionary<string, IPCB_LibComponent>(StringComparer.Ordinal);
-        var iterator = target.Library.LibraryIterator_Create();
-        if (iterator is null)
-            return Error("Failed to create PCB library footprint iterator.");
-        foreach (var item in PcbLibraryFootprints(target.Library, iterator))
-            existing.TryAdd(RoutingUpperCase(item.GetState_Pattern()), item);
+        string? targetError = LibraryBatchTargetError(specs, client.GetCurrentView()?.GetOwnerDocument()?.GetFileName());
+        if (targetError is not null)
+            return Error(targetError);
+        var server = PCB.GlobalVars.PCBServer ?? throw new CommandUnavailable("The PCB editor is unavailable");
 
         var failed = new List<string>();
         var problems = new List<string>();
         int created = 0, edited = 0, models = 0, primitiveErrors = 0;
+        ActivePcbLibrary? target = null;
+        Dictionary<string, IPCB_LibComponent>? existing = null;
         IPCB_LibComponent? component = null;
-        bool editing = false;
-        bool shown = false;
-        bool registrationAttempted = false;
-        target.Server.PreProcess();
+        bool editing = false, shown = false, processing = false;
+        var modified = new Dictionary<string, IServerDocument>(StringComparer.OrdinalIgnoreCase);
         try
         {
             foreach (var row in specs)
             {
+                if (row.Kind == "FPLIB")
+                {
+                    string path = row.Token(1);
+                    if (!File.Exists(path))
+                        return Error($"Could not open and focus {path} - nothing was created");
+                    markNativeStarted();
+                    var document = FindProjectEditor(path) ?? client.OpenDocument("PCBLIB", path);
+                    if (document is null || !SamePcbLibraryPath(path, document.GetFileName()))
+                        return Error($"Could not open and focus {path} - nothing was created", uncertain: document is not null);
+                    client.ShowDocument(document);
+                    ActivePcbLibrary? library;
+                    try { library = CurrentPcbLibrary(); }
+                    catch (CommandUnavailable error) { return Error(error.Message); }
+                    if (library is null || !SamePcbLibraryPath(path, library.Board.GetState_FileName()))
+                        return Error($"Could not open and focus {path} - nothing was created");
+                    if (!SamePcbLibraryPath(target?.Board.GetState_FileName(), path))
+                    {
+                        component = null;
+                        existing = null;
+                    }
+                    target = library;
+                    continue;
+                }
+
+                if (row.Kind is "FOOTPRINT" or "EDITFOOTPRINT")
+                {
+                    target ??= CurrentPcbLibrary();
+                    if (target is null)
+                        return Error("No PCB library document is active");
+                    if (existing is null)
+                    {
+                        var iterator = target.Library.LibraryIterator_Create();
+                        if (iterator is null)
+                            return Error("Failed to create PCB library footprint iterator.");
+                        existing = new Dictionary<string, IPCB_LibComponent>(StringComparer.Ordinal);
+                        foreach (var item in PcbLibraryFootprints(target.Library, iterator))
+                            existing.TryAdd(RoutingUpperCase(item.GetState_Pattern()), item);
+                    }
+                    if (!processing)
+                    {
+                        markNativeStarted();
+                        server.PreProcess();
+                        processing = true;
+                    }
+                }
+                if (target is null || existing is null)
+                    continue;
+
                 if (row.Kind == "FOOTPRINT")
                 {
                     component = null;
@@ -1045,7 +1048,7 @@ internal sealed partial class EditorCommands
                         primitiveErrors++;
                         continue;
                     }
-                    registrationAttempted = true;
+                    modified.TryAdd(target.Board.GetState_FileName(), target.Document);
                     component = RegisterLibraryBatchComponent(target, name, row.Field(2));
                     existing.Add(RoutingUpperCase(name), component);
                     created++;
@@ -1062,6 +1065,7 @@ internal sealed partial class EditorCommands
                     }
                     shown = target.Library.GetState_CurrentComponent()?.GetState_Pattern() == component.GetState_Pattern();
                     edited++;
+                    modified.TryAdd(target.Board.GetState_FileName(), target.Document);
                 }
                 else if (component is not null && row.Kind == "MODEL3D")
                 {
@@ -1075,7 +1079,7 @@ internal sealed partial class EditorCommands
                         primitiveErrors++;
                     }
                 }
-                else if (component is not null && editing && row.Kind.Length != 0 && row.Kind != "FPLIB")
+                else if (component is not null && editing && row.Kind.Length != 0)
                     problems.Add($"line {row.Line}: {row.Kind} is ignored - only MODEL3D can be added to an existing footprint");
                 else if (component is not null)
                 {
@@ -1094,21 +1098,68 @@ internal sealed partial class EditorCommands
         {
             try
             {
-                target.Server.PostProcess();
+                if (processing)
+                    server.PostProcess();
             }
             finally
             {
-                if (registrationAttempted || edited != 0)
-                    target.Document.SetModified(true);
+                foreach (var document in modified.Values)
+                    document.SetModified(true);
             }
         }
 
-        if (component is not null)
+        if (target is not null && component is not null)
         {
             target.Library.SetState_CurrentComponent(component);
             target.Board.ViewManager_FullUpdate();
         }
         return Success(new { created, edited, models_added = models, primitive_errors = primitiveErrors, failed, problems });
+    }
+
+    private static string? LibraryBatchTargetError(LibraryBatchRecord[] specs, string? path)
+    {
+        bool hasFootprint = false, requiresFootprint = false;
+        foreach (var row in specs)
+        {
+            if (row.Kind == "FPLIB")
+            {
+                string next = row.Token(1);
+                if (next.Length != 0 && (!Path.IsPathFullyQualified(next) ||
+                    !Path.GetExtension(next).Equals(".PcbLib", StringComparison.OrdinalIgnoreCase)))
+                    return "An explicit batch target must be an absolute .PcbLib path.";
+                requiresFootprint |= hasFootprint && !SamePcbLibraryPath(path, next);
+                path = next;
+            }
+            else if (row.Kind is "FOOTPRINT" or "EDITFOOTPRINT")
+            {
+                hasFootprint = true;
+                requiresFootprint = false;
+            }
+            else if (requiresFootprint && row.Kind.Length != 0)
+                return "The batch continues a footprint after switching its target library.";
+        }
+        return null;
+    }
+
+    private static string[] ReadFootprintSpecLines(string file)
+    {
+        byte[] bytes = File.ReadAllBytes(file);
+        // TStringList recognises these BOMs and otherwise uses the Windows ANSI code page.
+        Encoding encoding = bytes.AsSpan().StartsWith(Encoding.UTF8.Preamble) ? Encoding.UTF8 :
+            bytes.AsSpan().StartsWith(Encoding.Unicode.Preamble) ? Encoding.Unicode :
+            bytes.AsSpan().StartsWith(Encoding.BigEndianUnicode.Preamble) ? Encoding.BigEndianUnicode :
+            CodePagesEncodingProvider.Instance.GetEncoding((int)GetACP()) ?? Encoding.UTF8;
+        int start = bytes.AsSpan().StartsWith(encoding.Preamble) ? encoding.Preamble.Length : 0;
+        string source = encoding.GetString(bytes, start, bytes.Length - start);
+        // SetTextStr consumes a C-style string even if the file carries embedded NULs.
+        int nul = source.IndexOf('\0');
+        if (nul >= 0)
+            source = source[..nul];
+        using var reader = new StringReader(source);
+        var lines = new List<string>();
+        while (reader.ReadLine() is { } line)
+            lines.Add(line);
+        return [.. lines];
     }
 
     private static IPCB_LibComponent RegisterLibraryBatchComponent(ActivePcbLibrary target, string name, string description)

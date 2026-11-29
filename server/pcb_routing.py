@@ -69,9 +69,13 @@ def _baseline(snapshot, directory, *, include_float_values=False):
         != snapshot["manifest"]["fingerprint"]
     ):
         raise ValueError("Baseline signature changed while staging the operation")
-    if include_float_values and (
-        sealed := snapshot["manifest"]["files"].get(audit.ROUTING_FLOAT_VALUES)
-    ):
+    if include_float_values:
+        sealed = snapshot["manifest"]["files"].get(audit.ROUTING_FLOAT_VALUES)
+        if sealed is None:
+            # Only an inventory already verified without a witness can use the
+            # legacy guard. A missing staged copy of a sealed witness is an error.
+            (directory / "baseline-no-float-witness.txt").write_bytes(b"legacy\n")
+            return
         values = (source_directory / audit.ROUTING_FLOAT_VALUES).read_bytes()
         if len(values) != sealed["bytes"] or hashlib.sha256(values).hexdigest() != sealed["sha256"]:
             raise ValueError("Baseline float values changed while staging the operation")

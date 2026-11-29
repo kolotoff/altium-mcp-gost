@@ -65,7 +65,7 @@ internal sealed partial class EditorCommands
         return Success(new { success = true, updated_count = found, not_found_layers = missing });
     }
 
-    private object WritePcbLayerNamesById(JsonElement parameters)
+    private object WritePcbLayerNamesById(JsonElement parameters, Action markNativeStarted)
     {
         var records = ReadPcbLayerEditRecords(parameters, "layer_names_by_id");
         if (records.Length == 0)
@@ -94,15 +94,7 @@ internal sealed partial class EditorCommands
                 missing.Add(record);
                 continue;
             }
-            ReadOnlySpan<char> idToken = record.AsSpan(0, separator).Trim();
-            ReadOnlySpan<char> unsignedToken = idToken;
-            if (!unsignedToken.IsEmpty && unsignedToken[0] is '+' or '-')
-                unsignedToken = unsignedToken[1..];
-            if (unsignedToken.StartsWith("$", StringComparison.Ordinal) ||
-                unsignedToken.StartsWith("x", StringComparison.OrdinalIgnoreCase) ||
-                unsignedToken.StartsWith("0x", StringComparison.OrdinalIgnoreCase))
-                throw new CommandUnavailable("The layer-name request uses DelphiScript's legacy hexadecimal ID syntax");
-            int id = int.TryParse(idToken, NumberStyles.Integer, CultureInfo.InvariantCulture, out int parsed) ? parsed : -1;
+            int id = ReadDelphiLayerId(record.AsSpan(0, separator));
             if (layers.TryGetValue(id, out var layer))
                 renames.Add((layer, record[(separator + 1)..]));
             else
@@ -111,6 +103,7 @@ internal sealed partial class EditorCommands
 
         int updated = 0;
         var server = PCB.GlobalVars.PCBServer;
+        markNativeStarted();
         server.PreProcess();
         try
         {
@@ -132,6 +125,22 @@ internal sealed partial class EditorCommands
             success = true, updated_count = updated, not_found_layer_ids = missing,
             message = $"Updated {updated} PCB layer names."
         });
+    }
+
+    private static int ReadDelphiLayerId(ReadOnlySpan<char> text)
+    {
+        // StrToIntDef accepts leading spaces, signed hex and full 32-bit hex bit patterns.
+        text = text.TrimStart(' ');
+        if (text.IsEmpty)
+            return -1;
+        var digits = text[0] is '+' or '-' ? text[1..] : text;
+        int prefix = digits.StartsWith("0x", StringComparison.OrdinalIgnoreCase) ? 2 :
+            digits.StartsWith("$", StringComparison.Ordinal) || digits.StartsWith("x", StringComparison.OrdinalIgnoreCase) ? 1 : 0;
+        if (prefix == 0)
+            return int.TryParse(text, NumberStyles.AllowLeadingSign, CultureInfo.InvariantCulture, out int value) ? value : -1;
+        if (!uint.TryParse(digits[prefix..], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out uint bits))
+            return -1;
+        return text[0] == '-' ? unchecked(-(int)bits) : unchecked((int)bits);
     }
 
     private object ClearPcbRoutePathLayer(JsonElement parameters)

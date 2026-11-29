@@ -567,8 +567,10 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
 
         async def native(command, params):
             self.assertEqual((command, params["operation"]), ("pcb_routing", "batch"))
-            staged = Path(params["operation_directory"]) / f"baseline-{audit.ROUTING_FLOAT_VALUES}"
+            directory = Path(params["operation_directory"])
+            staged = directory / f"baseline-{audit.ROUTING_FLOAT_VALUES}"
             self.assertEqual(staged.read_bytes(), values)
+            self.assertFalse((directory / "baseline-no-float-witness.txt").exists())
             return {"success": False, "error": "native test stub"}
 
         service = workflow.RoutingService(AsyncMock(side_effect=native))
@@ -580,6 +582,19 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         source.write_bytes(values.replace(b"\t1\r\n", b"\t2\r\n"))
         with self.assertRaisesRegex(ValueError, "Snapshot file was changed: routing-float-values.tsv"):
             await service.batch(baseline, operations, apply=True)
+        service.execute.assert_awaited_once()
+
+    async def test_live_batch_marks_only_verified_witness_free_baseline(self):
+        async def native(command, params):
+            self.assertEqual((command, params["operation"]), ("pcb_routing", "batch"))
+            directory = Path(params["operation_directory"])
+            self.assertEqual((directory / "baseline-no-float-witness.txt").read_bytes(), b"legacy\n")
+            self.assertFalse((directory / f"baseline-{audit.ROUTING_FLOAT_VALUES}").exists())
+            return {"success": False, "error": "native test stub"}
+
+        service = workflow.RoutingService(AsyncMock(side_effect=native))
+        operation = dict(kind="track", action="remove", old=self.before["tables"]["tracks"][0])
+        await service.batch(self.root / "before", [operation], apply=True)
         service.execute.assert_awaited_once()
 
     async def test_apply_reconciles_readback_instead_of_trusting_native_success(self):

@@ -28,7 +28,7 @@ internal sealed partial class EditorCommands
 
     private readonly record struct BoardOrigin(int X, int Y);
 
-    private object ReadLayout(JsonElement parameters)
+    private object ReadLayout(JsonElement parameters, Action markNativeStarted)
     {
         var board = RequireActivePcb(StringParameter(parameters, "board_path"));
         var wanted = new HashSet<string>(StringParameter(parameters, "layout_designators")
@@ -146,6 +146,7 @@ internal sealed partial class EditorCommands
 
         AddLayoutLine(text, $"X|{skipped}");
         text.Append("B|").AppendLine(board.GetState_FileName());
+        markNativeStarted();
         return Success(text.ToString());
     }
 
@@ -300,32 +301,7 @@ internal sealed partial class EditorCommands
 
     private static void AppendPour(StringBuilder destination, BoardOrigin origin, IPCB_Polygon pour)
     {
-        // These two fields have no strongly typed getter in the Altium 26.11 SDK.
-        // Only use its parameter export when both flags are available.
-        string exported = "";
-        try
-        {
-            pour.Export_ToParameters(ref exported);
-        }
-        catch (Exception error) when (error is COMException or NotImplementedException)
-        {
-            CSharpPlugin.SdkStartupLog.Write($"Polygon parameter export: {error.GetType().Name} 0x{error.HResult:X8}");
-        }
-        if (!TryReadExportedFlag(exported, "ObeyPolygonCutout", out bool obeyCutouts) ||
-            !TryReadExportedFlag(exported, "OptimalVoidRotation", out bool optimalVoidRotation))
-        {
-            try
-            {
-                dynamic native = pour;
-                obeyCutouts = (bool)native.GetState_ObeyPolygonCutout();
-                optimalVoidRotation = (bool)native.GetState_OptimalVoidRotation();
-            }
-            catch (Exception error) when (error is COMException or NotImplementedException or Microsoft.CSharp.RuntimeBinder.RuntimeBinderException)
-            {
-                CSharpPlugin.SdkStartupLog.Write($"Polygon flags unavailable on {pour.GetState_Name()}: {error.Message}");
-                throw new CommandUnavailable("The installed SDK cannot return both exact polygon pour flags");
-            }
-        }
+        var (obeyCutouts, optimalVoidRotation) = ReadNativePolygonFlags(pour);
 
         destination.Append(CultureInfo.InvariantCulture,
             $"G|{LayerName(pour)}|{NetName(pour)}|{pour.GetState_Name()}|{(int)pour.GetState_PolyHatchStyle()}|{(int)pour.GetState_PourOver()}");
@@ -340,29 +316,39 @@ internal sealed partial class EditorCommands
             AppendOutlineSegment(destination, origin, pour.GetState_Segments(index));
     }
 
-    private static bool TryReadExportedFlag(string properties, string key, out bool value)
+    private static (bool ObeyCutouts, bool OptimalVoidRotation) ReadNativePolygonFlags(IPCB_Polygon pour)
     {
-        foreach (var field in properties.Split(['|', '\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        try
         {
-            int separator = field.IndexOf('=');
-            if (separator < 0 || !field[..separator].Trim().Equals(key, StringComparison.OrdinalIgnoreCase))
-                continue;
-            switch (field[(separator + 1)..].Trim().ToUpperInvariant())
-            {
-                case "TRUE":
-                case "1":
-                case "T":
-                    value = true;
-                    return true;
-                case "FALSE":
-                case "0":
-                case "F":
-                    value = false;
-                    return true;
-            }
+            var native = NativePolygon(pour);
+            return (native.GetState_ObeyPolygonCutout(), native.GetState_OptimalVoidRotation());
         }
-        value = false;
-        return false;
+        catch (Exception error) when (IsUnavailablePcbInterface(error))
+        {
+            CSharpPlugin.SdkStartupLog.Write($"Polygon flags unavailable on {pour.GetState_Name()}: {error.Message}");
+            throw new CommandUnavailable("The installed SDK cannot return both exact polygon pour flags");
+        }
+    }
+
+    // The Properties panel uses this interface for the fields omitted from PCB.IPCB_Polygon.
+    private static PCBInterfaces.IPCB_Polygon2 NativePolygon(IPCB_Polygon polygon) =>
+        PcbNativeInterface<PCBInterfaces.IPCB_Polygon2>(polygon);
+
+    private static bool IsUnavailablePcbInterface(Exception error) =>
+        error is InvalidCastException or NotImplementedException or FileNotFoundException or TypeLoadException or MissingMethodException ||
+        error is COMException { ErrorCode: unchecked((int)0x80004002) or unchecked((int)0x80004001) or unchecked((int)0x80020003) };
+
+    private static T PcbNativeInterface<T>(object item) where T : class
+    {
+        nint unknown = Marshal.GetIUnknownForObject(item);
+        try
+        {
+            return (T)Marshal.GetTypedObjectForIUnknown(unknown, typeof(T));
+        }
+        finally
+        {
+            Marshal.Release(unknown);
+        }
     }
 
     private static void AppendOutlineSegment(StringBuilder destination, BoardOrigin origin, PolySegment segment)

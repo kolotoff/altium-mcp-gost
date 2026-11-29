@@ -13,6 +13,7 @@
     <Reference Include="Altium.McpSdk" HintPath="$(AltiumMcpHotReloadBootstrap)" Private="false" />
     <Reference Include="Altium.SDK" HintPath="$(AltiumSystemDir)/Altium.SDK.dll" Private="false" />
     <Reference Include="Altium.SDK.Interfaces" HintPath="$(AltiumSystemDir)/Altium.SDK.Interfaces.dll" Private="false" />
+    <Reference Include="Altium.Edp.Interfaces" HintPath="$(AltiumSystemDir)/Altium.Edp.Interfaces.dll" Private="false" />
     <Compile Remove="HotEditorDispatch.cs" />
     <Compile Include="../EditorCommands*.cs;../DirectEditorDispatch.cs" />
     <AssemblyMetadata Include="AltiumMcpDevelopmentBuild" Value="$(HotReloadBuildLabel)" />

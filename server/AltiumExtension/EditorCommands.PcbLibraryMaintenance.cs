@@ -131,7 +131,7 @@ internal sealed partial class EditorCommands
             return SetSchematicModelLibrary(fields[1], fields.ElementAtOrDefault(2) ?? "", markNativeStarted);
         string argument = fields.ElementAtOrDefault(1) ?? "";
         if (command == "FOOTPRINT_PRIMITIVE_DUMP" && argument.Length != 0)
-            return ReadCompactPcbLibraryFootprint(argument);
+            return ReadCompactPcbLibraryFootprint(argument, markNativeStarted);
         if (command == "PCB_LIB_DESCRIPTION_DUMP")
             return ReadPcbLibraryDescriptions(argument.Length == 0 ? "*" : argument);
         if (command == "PCB_LIB_OPEN" && argument.Length != 0)
@@ -552,30 +552,113 @@ internal sealed partial class EditorCommands
         var excluded = LibraryMaintenanceExclusions(parameters);
         string[] names = MaintenanceFootprintNames(target, "*");
         var skipped = names.Where(name => excluded.Contains(LibraryKey(name))).ToArray();
+        var selected = names.Where(name => !excluded.Contains(LibraryKey(name))).ToArray();
+        PCBInterfaces.IPCB_Board2? nativeBoard = null;
+        try
+        {
+            foreach (string name in selected)
+            {
+                var footprint = FindMaintenanceFootprint(target, name);
+                if (footprint is null)
+                    continue;
+                var bodies = MaintenanceBodies(footprint).ToArray();
+                if (bodies.Any(body => !body.GetOverrideColor()))
+                {
+                    nativeBoard ??= PcbNativeInterface<PCBInterfaces.IPCB_Board2>(target.Board);
+                    foreach (var body in bodies)
+                        _ = PcbNativeInterface<RT_PCB.IPCB_Primitive>(body);
+                }
+            }
+        }
+        catch (Exception error) when (IsUnavailablePcbInterface(error))
+        {
+            throw new CommandUnavailable("The installed PCB SDK cannot register an undoable 3D body replacement.");
+        }
+
         var modified = new List<string>();
         int updated = 0;
         InLibraryMaintenanceTransaction(target, markNativeStarted, () =>
         {
-            foreach (string name in names.Where(name => !excluded.Contains(LibraryKey(name))))
+            foreach (string name in selected)
             {
-                int before = updated;
-                foreach (var body in MaintenanceBodies(ActivateMaintenanceFootprint(target, name)))
-                {
-                    ModifyLibraryBody(body, () =>
-                    {
-                        body.SetOverrideColor(true);
-                        body.SetBodyColor3D(color);
-                    });
-                    updated++;
-                }
-                if (updated != before)
-                    modified.Add(name);
+                var footprint = ActivateMaintenanceFootprint(target, name);
+                var bodies = MaintenanceBodies(footprint).ToArray();
+                if (bodies.Length == 0)
+                    continue;
+                if (bodies.Any(body => !body.GetOverrideColor()))
+                    ReplaceLibraryBodiesForColor(target, footprint, nativeBoard ??
+                        throw new InvalidOperationException("A 3D body's override changed during preflight."), bodies, color);
+                else
+                    foreach (var body in bodies)
+                        ModifyLibraryBody(body, () =>
+                        {
+                            body.SetOverrideColor(true);
+                            body.SetBodyColor3D(color);
+                        });
+                updated += bodies.Length;
+                modified.Add(name);
             }
             return updated != 0;
         });
         return Success(new { success = true, red, green, blue, body_color_3d = color, footprints_seen = names.Length,
             footprints_processed = names.Length - skipped.Length, footprints_modified = modified.Count, bodies_seen = updated,
             bodies_updated = updated, skipped_footprints = skipped, modified_footprints = modified });
+    }
+
+    private static void ReplaceLibraryBodiesForColor(ActivePcbLibrary target, IPCB_LibComponent footprint,
+        PCBInterfaces.IPCB_Board2 board, IPCB_ComponentBody[] bodies, uint color)
+    {
+        // Scalar Undo restores RGB but omits OverrideColor. The native journal captures both on removal.
+        var originals = bodies.Select(PcbNativeInterface<RT_PCB.IPCB_Primitive>).ToArray();
+        var copies = new IPCB_ComponentBody?[bodies.Length];
+        var attachmentAttempted = new bool[bodies.Length];
+        try
+        {
+            for (int index = 0; index < bodies.Length; index++)
+            {
+                var body = bodies[index];
+                var detached = ((IPCB_Primitive)body).Replicate()
+                    ?? throw new InvalidOperationException("Altium could not replicate the 3D body for Undo.");
+                var replacement = copies[index] = (IPCB_ComponentBody)detached;
+                string uniqueId = body.GetState_UniqueId();
+                if (replacement.GetState_UniqueId() != uniqueId)
+                    replacement.SetState_UniqueID(uniqueId);
+                replacement.SetOverrideColor(true);
+                replacement.SetBodyColor3D(color);
+                replacement.SetState_Selected(body.GetState_Selected());
+            }
+
+            // Undo reattaches removals in reverse. Attach the new bodies in their original order.
+            for (int index = originals.Length - 1; index >= 0; index--)
+                board.CancelPrimaryWarehouseRegistration(originals[index]);
+            if (MaintenanceBodies(footprint).Any())
+                throw new InvalidOperationException("Altium did not detach every original 3D body.");
+
+            for (int index = 0; index < copies.Length; index++)
+            {
+                var copy = copies[index]!;
+                ModifyLibraryBody(copy, () =>
+                {
+                    // Altium may take ownership even if attachment reports an error.
+                    attachmentAttempted[index] = true;
+                    target.Board.AddPCBObject(copy);
+                });
+            }
+
+            var attached = MaintenanceBodies(footprint).ToArray();
+            if (attached.Length != copies.Length || attached.Where((body, index) =>
+                    !SameNativeObject(body, copies[index]!) || !body.GetOverrideColor() || body.GetBodyColor3D() != color).Any())
+                throw new InvalidOperationException("Altium did not attach the expected 3D bodies in their original order.");
+        }
+        finally
+        {
+            for (int index = 0; index < copies.Length; index++)
+                if (!attachmentAttempted[index] && copies[index] is { } copy)
+                {
+                    IPCB_Primitive detached = copy;
+                    target.Server.DestroyPCBObject(ref detached);
+                }
+        }
     }
 
     private object ProcessLibraryProjectionPrimitives(ActivePcbLibrary target, JsonElement parameters, string command,

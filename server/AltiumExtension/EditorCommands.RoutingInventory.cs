@@ -68,6 +68,49 @@ internal sealed partial class EditorCommands
         return comparison - 2;
     }
 
+    // TStringList.Sort partitions around the middle element and swaps equal
+    // entries. Match its partitioning because distinct signature rows can tie.
+    private static void SortRoutingRows(List<string> rows)
+    {
+        SortRange(0, rows.Count - 1);
+
+        void SortRange(int first, int last)
+        {
+            while (first < last)
+            {
+                int left = first, right = last, pivot = first + (last - first) / 2;
+                do
+                {
+                    while (CompareRoutingRows(rows[left], rows[pivot]) < 0)
+                        left++;
+                    while (CompareRoutingRows(rows[right], rows[pivot]) > 0)
+                        right--;
+                    if (left > right)
+                        break;
+                    (rows[left], rows[right]) = (rows[right], rows[left]);
+                    if (pivot == left)
+                        pivot = right;
+                    else if (pivot == right)
+                        pivot = left;
+                    left++;
+                    right--;
+                } while (left <= right);
+
+                // Bound recursion by sorting the shorter partition first.
+                if (right - first < last - left)
+                {
+                    SortRange(first, right);
+                    first = left;
+                }
+                else
+                {
+                    SortRange(left, last);
+                    last = right;
+                }
+            }
+        }
+    }
+
     private static string RoutingNet(IPCB_Primitive primitive) => primitive.GetState_Net()?.GetState_Name() ?? "";
 
     private static int RoutingLowLayer(IPCB_Via via) => (int)new V7_Layer(via.GetState_LowLayer()).SafeV6Layer();
@@ -94,22 +137,19 @@ internal sealed partial class EditorCommands
     private static string RoutingTrackGeometry(IPCB_Track track) => RoutingTrackGeometry(track.GetState_X1(),
         track.GetState_Y1(), track.GetState_X2(), track.GetState_Y2(), track.GetState_Width(), (int)track.GetState_Layer());
 
-    private static void ExportRoutingInventory(IPCB_Board board, string directory, string snapshotId,
-        RoutingFloatValues floatValues)
+    private static RoutingFloatValues ExportRoutingInventory(IPCB_Board board, string directory, string snapshotId)
     {
-        bool provisional = floatValues.Marker is not null;
-        File.WriteAllText(Path.Combine(directory, "inventory-status.txt"), provisional ? "formatting\r\n" : "exporting\r\n");
-        string output = provisional ? Directory.CreateDirectory(Path.Combine(directory, "native-inventory")).FullName : directory;
+        File.WriteAllText(Path.Combine(directory, "inventory-status.txt"), "exporting\r\n");
+        var floatValues = new RoutingFloatValues();
         var tables = new RoutingInventoryTables();
         var signature = CollectRoutingInventory(board, floatValues, null, tables);
-        if (!provisional)
-            signature.Sort(CompareRoutingRows);
+        SortRoutingRows(signature);
         tables.Summary.Add(RoutingFormat($"snapshot_id\t{snapshotId}"));
-        tables.Write(output);
-        File.WriteAllLines(Path.Combine(output, "board-signature.txt"), signature);
-        floatValues.CopyTo(output);
-        if (!provisional)
-            File.WriteAllText(Path.Combine(directory, "inventory-status.txt"), "complete\r\n");
+        tables.Write(directory);
+        File.WriteAllLines(Path.Combine(directory, "board-signature.txt"), signature);
+        floatValues.Write(directory);
+        File.WriteAllText(Path.Combine(directory, "inventory-status.txt"), "complete\r\n");
+        return floatValues;
     }
 
     private static List<string> CollectRoutingInventory(IPCB_Board board, RoutingFloatValues floatValues,
@@ -309,7 +349,7 @@ internal sealed partial class EditorCommands
             var pair = (IPCB_DifferentialPair)primitive;
             pairs.Add($"[\"{RoutingEscape(pair.GetState_Name())}\",\"{RoutingEscape(pair.GetState_PositiveNet()?.GetState_Name())}\",\"{RoutingEscape(pair.GetState_NegativeNet()?.GetState_Name())}\"]");
         }
-        pairs.Sort(CompareRoutingRows);
+        SortRoutingRows(pairs);
         return RoutingEscape("[" + string.Join(',', pairs) + "]");
     }
 

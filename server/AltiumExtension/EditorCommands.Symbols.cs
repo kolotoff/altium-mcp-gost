@@ -851,8 +851,8 @@ internal sealed partial class EditorCommands
         var other = Symbols(library).FirstOrDefault(item => !SameSchematicObject(item, current));
         if (other is null)
             return false;
-        library.SetState_Current_SchComponent(other);
-        library.SetState_Current_SchComponent(current);
+        // Switching symbols clears the component transaction's native Undo record.
+        library.Notify_FullUpdate();
         library.GraphicallyInvalidate();
         return true;
     }

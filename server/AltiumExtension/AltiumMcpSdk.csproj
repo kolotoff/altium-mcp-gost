@@ -26,6 +26,7 @@
       <HintPath>$(AltiumSystemDir)/Altium.SDK.Interfaces.dll</HintPath>
       <Private>false</Private>
     </Reference>
+    <Reference Include="Altium.Edp.Interfaces" HintPath="$(AltiumSystemDir)/Altium.Edp.Interfaces.dll" Private="false" />
     <None Update="AltiumMcpSdk.ins;AltiumMcpSdk.rcs" CopyToOutputDirectory="PreserveNewest" />
     <Compile Remove="HotReload/**/*.cs" />
   </ItemGroup>

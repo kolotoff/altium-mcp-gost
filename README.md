@@ -1054,13 +1054,12 @@ editor and output commands. Both batch baseline checks and all batch edits
 run in one editor request. The Python planner and inventory reconciliation
 are shared across backends.
 
-The SDK reads standalone routing snapshots. A correlated file-only
-DelphiScript step preserves the exact Altium floating-point spellings and
-signature order that managed guards require. Earlier snapshots without these
-values use the resident guarded paths. When Undo or repour encounters a new
-floating-point value, the SDK captures the exact post-edit inventory in the
-same editor request. The file-only formatter completes the recorded inventory
-under the owner lock.
+The SDK writes routing inventory, Altium floating-point spellings, and the
+signature in the same editor request. Guarded operations use the sealed
+floating-point witness when one is present. For an earlier sealed snapshot
+without a witness, the SDK checks the live signature using the snapshot's
+record shape. Python can still reconcile an outstanding inventory receipt
+from an older SDK build using its correlated file-only formatter.
 
 Commands outside the advertised capabilities and commands refused before
 execution use the resident bridge. A lost response keeps its receipt and

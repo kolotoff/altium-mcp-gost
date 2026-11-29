@@ -17,7 +17,7 @@ internal sealed partial class EditorCommands
 
     private sealed record RoutingSelector(string Kind, string Net, string Geometry, int Layer);
 
-    private object CaptureRoutingSnapshot(JsonElement parameters, string requestId)
+    private object CaptureRoutingSnapshot(JsonElement parameters, string requestId, Action markNativeStarted)
     {
         string expected = StringParameter(parameters, "expected_board");
         string directory = GuardedOperationDirectory(parameters, expected);
@@ -30,25 +30,25 @@ internal sealed partial class EditorCommands
         {
             var board = GuardedInspectionBoard(server, expected);
             RequireExactRoutingView(server, board.GetState_FileName());
+            markNativeStarted();
             receipt.Status("started", 0);
-            var floats = ProvisionalRoutingFloatValues(id);
-            ExportRoutingInventory(board, directory, id, floats);
-            receipt.Status("native_snapshot_complete_format_pending", 0);
-            return Success(new { exported = true, snapshot_id = id, needs_routing_format = true });
+            ExportRoutingInventory(board, directory, id);
+            receipt.Status("complete", 0);
+            return Success(new { exported = true, snapshot_id = id });
         });
     }
 
-    private object InspectGuardedRouting(JsonElement parameters, string requestId, bool select)
+    private object InspectGuardedRouting(JsonElement parameters, string requestId, Action markNativeStarted, bool select)
     {
         string expected = StringParameter(parameters, "expected_board");
         string directory = GuardedOperationDirectory(parameters, expected);
         var server = PCB.GlobalVars.PCBServer ?? throw new CommandUnavailable("The PCB editor is unavailable");
-        var floats = ReadGuardedFloatValues(directory);
-
         var receipt = new RoutingBatchReceipt(directory, requestId);
         return ExecuteGuardedInspection(receipt, () =>
         {
+            var floats = ReadGuardedFloatValues(directory);
             var board = GuardedInspectionBoard(server, expected);
+            markNativeStarted();
             receipt.Status("started", 0);
             CheckRoutingBaseline(board, directory, floats);
             var selectors = ReadRoutingSelectors(directory, select);
@@ -64,12 +64,13 @@ internal sealed partial class EditorCommands
     {
         try
         {
-            RequireSupportedRoutingCollation(directory);
+            if (!File.Exists(Path.Combine(directory, "baseline-signature.txt")))
+                throw new FileNotFoundException();
             return RoutingFloatValues.Read(directory);
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or DecoderFallbackException)
         {
-            throw new CommandUnavailable("The managed bridge requires the staged PCB signature and floating-point values");
+            throw new RoutingBatchRejected("The managed bridge requires the staged PCB signature and floating-point values");
         }
 
     }
@@ -232,8 +233,9 @@ internal sealed partial class EditorCommands
                     name = width.GetState_Name(), scope1 = width.GetState_Scope1Expression(),
                     minimum_raw = width.GetState_MinWidth(layer), preferred_raw = width.GetState_FavoredWidth(layer),
                     maximum_raw = width.GetState_MaxWidth(layer), impedance_driven = width.GetState_ImpedanceDriven(),
-                    minimum_impedance = width.GetState_MinImpedance(), preferred_impedance = width.GetState_FavoredImpedance(),
-                    maximum_impedance = width.GetState_MaxImpedance()
+                    minimum_impedance = ExactDelphiNumber(width.GetState_MinImpedance()),
+                    preferred_impedance = ExactDelphiNumber(width.GetState_FavoredImpedance()),
+                    maximum_impedance = ExactDelphiNumber(width.GetState_MaxImpedance())
                 },
                 differential_rule = pair is null ? null : new
                 {

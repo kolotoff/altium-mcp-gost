@@ -16,21 +16,24 @@ internal sealed partial class EditorCommands
     private object ReadPcbQuery(JsonElement parameters, Action markNativeStarted)
     {
         string mm = StringParameter(parameters, "expr_mm"), mil = StringParameter(parameters, "expr_mil");
-        RequireUnambiguousQueryArguments(mm, mil);
         var area = ReadQueryArea(StringParameter(parameters, "area"));
         int limit = parameters.TryGetProperty("limit", out var value) && value.TryGetInt32(out int number)
             ? number : 200;
         if (limit is < 0 or > 1_000_000)
             return Error("limit must be from 0 to 1,000,000");
 
+        CheckLiteralQueryTarget(parameters, mm, mil);
         var board = ResolveQueryBoard(parameters, markNativeStarted, out var failure);
         if (board is null)
             return failure!;
+        mm = QueryLayerNames(board, mm);
+        mil = QueryLayerNames(board, mil);
+        var literalQuery = PrepareLiteralQuery(board, mm, mil);
         return WithQuerySelection(board, markNativeStarted, (saved, view) =>
         {
             string unit = QueryEngineUnit(board, saved, view);
-            string expression = QueryLayerNames(board, unit == "mil" ? mil : mm);
-            var items = RunNativeBoardQuery(saved, view, expression);
+            string expression = unit == "mil" ? mil : mm;
+            var items = RunNativeBoardQuery(saved, view, expression, literalQuery);
             return (Unit: unit, Expression: expression, Items: items);
         }, captured =>
         {
@@ -73,7 +76,6 @@ internal sealed partial class EditorCommands
             TRuleKind.eRule_PasteMaskExpansion or TRuleKind.eRule_PowerPlaneConnectStyle;
         string aMm = StringParameter(parameters, "a_mm"), aMil = StringParameter(parameters, "a_mil");
         string bMm = StringParameter(parameters, "b_mm"), bMil = StringParameter(parameters, "b_mil");
-        RequireUnambiguousQueryArguments(aMm, aMil, bMm, bMil);
         if (unary && bMm.Length > 0)
             return Error($"{name} rules apply to one object: leave object_b empty");
         if (!unary && bMm.Length == 0)
@@ -81,15 +83,21 @@ internal sealed partial class EditorCommands
         var areaA = ReadQueryArea(StringParameter(parameters, "area_a"));
         var areaB = ReadQueryArea(StringParameter(parameters, "area_b"));
 
+        CheckLiteralQueryTarget(parameters, aMm, aMil, bMm, bMil);
         var board = ResolveQueryBoard(parameters, markNativeStarted, out var failure);
         if (board is null)
             return failure!;
+        aMm = QueryLayerNames(board, aMm);
+        aMil = QueryLayerNames(board, aMil);
+        bMm = QueryLayerNames(board, bMm);
+        bMil = QueryLayerNames(board, bMil);
+        var literalQuery = PrepareLiteralQuery(board, aMm, aMil, bMm, bMil);
         return WithQuerySelection(board, markNativeStarted, (saved, view) =>
         {
             bool mil = QueryEngineUnit(board, saved, view) == "mil";
-            var a = RunNativeBoardQuery(saved, view, QueryLayerNames(board, mil ? aMil : aMm));
+            var a = RunNativeBoardQuery(saved, view, mil ? aMil : aMm, literalQuery);
             var b = unary ? new List<IPCB_Primitive>() :
-                RunNativeBoardQuery(saved, view, QueryLayerNames(board, mil ? bMil : bMm));
+                RunNativeBoardQuery(saved, view, mil ? bMil : bMm, literalQuery);
             return (A: a, B: b);
         }, captured =>
         {
@@ -207,6 +215,8 @@ internal sealed partial class EditorCommands
         {
             return QueryRecoveryError(path, error.Message);
         }
+        if (queryFailure is LiteralPcbQueryError)
+            return Error($"Altium could not read the expression: {queryFailure.Message}");
         if (queryFailure is not null)
             return Error($"PCB query failed: {queryFailure.Message}");
         try
@@ -366,18 +376,22 @@ internal sealed partial class EditorCommands
     }
 
     private static List<IPCB_Primitive> RunNativeBoardQuery(SavedQuerySelection saved, IServerDocumentView view,
-        string expression)
+        string expression, LiteralPcbQuery? literalQuery = null)
     {
-        RequireUnambiguousQueryArguments(expression);
         saved.Board.SelectedObjects_Clear();
-        var arguments = new ParameterList();
-        arguments.AddParameter("Apply", "True");
-        arguments.AddParameter("Expr", expression);
-        arguments.AddParameter("Select", "True");
         saved.FilterNeedsClear = true;
         try
         {
-            DXP.Utils.RunCommand("PCB:RunQuery", arguments.ToString(), view);
+            if (expression.Contains('|'))
+                (literalQuery ?? throw new InvalidOperationException("PCB query introduced a literal pipe")).Select(expression);
+            else
+            {
+                var arguments = new ParameterList();
+                arguments.AddParameter("Apply", "True");
+                arguments.AddParameter("Expr", expression);
+                arguments.AddParameter("Select", "True");
+                DXP.Utils.RunCommand("PCB:RunQuery", arguments.ToString(), view);
+            }
             return ReadNativeQuerySelection(saved.Board);
         }
         finally
@@ -393,10 +407,54 @@ internal sealed partial class EditorCommands
         saved.FilterNeedsClear = false;
     }
 
-    private static void RequireUnambiguousQueryArguments(params string[] expressions)
+    private void CheckLiteralQueryTarget(JsonElement parameters, params string[] expressions)
     {
-        if (expressions.Any(expression => expression.Contains(ParameterListConsts.ParametersSeparator, StringComparison.Ordinal)))
+        if (!expressions.Any(expression => expression.Contains('|')))
+            return;
+        // A literal separator requires the native model interface before focus or selection can change.
+        var server = PCB.GlobalVars.PCBServer;
+        string requested = StringParameter(parameters, "board_path").Trim();
+        var current = server?.GetCurrentPCBBoard();
+        var board = requested.Length == 0 || ProjectPathsMatch(current?.GetState_FileName(), requested)
+            ? current : server?.GetPCBBoardByPath(requested);
+        if (board is not null && (requested.Length == 0 || ProjectPathsMatch(board.GetState_FileName(), requested)) &&
+            string.Equals(Path.GetExtension(board.GetState_FileName()), ".PcbDoc", StringComparison.OrdinalIgnoreCase))
+            _ = GetLiteralQuery(board);
+        // An unopened PCB has no expression manager to inspect. The exact editor
+        // is checked after opening, when the request is already marked started.
+    }
+
+    private static LiteralPcbQuery? PrepareLiteralQuery(IPCB_Board board, params string[] expressions) =>
+        expressions.Any(expression => expression.Contains('|')) ? GetLiteralQuery(board) : null;
+
+    private static LiteralPcbQuery GetLiteralQuery(IPCB_Board board)
+    {
+        try
+        {
+            var nativeBoard = PcbNativeInterface<RT_PCB.IPCB_Board>(board);
+            var manager = PcbNativeInterface<RT_PCB.IPCB_BoardEx>(board).GetExpressionManager();
+            if (manager is null)
+                throw new CommandUnavailable("The installed SDK returned no PCB expression manager");
+            return new LiteralPcbQuery(nativeBoard, manager);
+        }
+        catch (Exception error) when (IsUnavailablePcbInterface(error))
+        {
+            CSharpPlugin.SdkStartupLog.Write($"Literal PCB query preflight failed: {error.Message}");
             throw new CommandUnavailable("The installed SDK PCB query command cannot pass a literal '|' in an expression");
+        }
+    }
+
+    private sealed class LiteralPcbQueryError(string message) : Exception(message);
+
+    private sealed record LiteralPcbQuery(RT_PCB.IPCB_Board Board, RT_PCB.IPCB_ExpressionManager Manager)
+    {
+        internal void Select(string expression)
+        {
+            if (!Manager.IsExpressionValid(expression, Board, out _, out _, out string error))
+                throw new LiteralPcbQueryError(string.IsNullOrEmpty(error) ? "The native PCB expression is invalid." : error);
+            Manager.HighlightByExpression(expression, Board,
+                new RT_Workspace.THighlightMethodSet(RT_Workspace.THighlightMethod.eHighlight_Select));
+        }
     }
 
     private static string QueryEngineUnit(IPCB_Board board, SavedQuerySelection saved, IServerDocumentView view)

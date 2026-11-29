@@ -5,20 +5,23 @@ namespace AltiumMcpSdk;
 
 internal sealed partial class EditorCommands
 {
-    private static RoutingFloatValues ProvisionalRoutingFloatValues(string snapshotId) =>
-        new([], [], $"@@@float-{snapshotId}-");
-
-    private sealed record RoutingFloatValues(byte[] Contents, Dictionary<RoutingFloatKey, string> Values, string? Marker = null)
+    private sealed class RoutingFloatValues(Dictionary<RoutingFloatKey, string>? baseline = null)
     {
-        internal const string FileName = "routing-float-values.tsv";
+        private const string FileName = "routing-float-values.tsv";
+        private const string LegacyMarker = "baseline-no-float-witness.txt";
         private const string Header = "value\ttext";
+        private readonly Dictionary<RoutingFloatKey, string> values = baseline ?? [];
 
         internal static RoutingFloatValues Read(string directory)
         {
-            byte[] contents = File.ReadAllBytes(Path.Combine(directory, "baseline-" + FileName));
-            using var reader = new StreamReader(new MemoryStream(contents, writable: false), RoutingUtf8);
+            string witness = Path.Combine(directory, "baseline-" + FileName);
+            string legacy = Path.Combine(directory, LegacyMarker);
+            if (!File.Exists(witness) && File.Exists(legacy) && File.ReadAllText(legacy) == "legacy\n")
+                return new RoutingFloatValues();
+
+            using var reader = new StreamReader(witness, RoutingUtf8);
             if (reader.ReadLine() != Header)
-                throw new CommandUnavailable("The staged PCB floating-point values have an invalid header");
+                throw new RoutingBatchRejected("The staged PCB floating-point values have an invalid header");
 
             var values = new Dictionary<RoutingFloatKey, string>();
             while (reader.ReadLine() is { } line)
@@ -28,9 +31,9 @@ internal sealed partial class EditorCommands
                     fields[1] != fields[1].Trim() ||
                     !double.TryParse(fields[1], NumberStyles.Float, CultureInfo.InvariantCulture, out double number) ||
                     !double.IsFinite(number) || !values.TryAdd(key, fields[1]))
-                    throw new CommandUnavailable("The staged PCB floating-point values are malformed");
+                    throw new RoutingBatchRejected("The staged PCB floating-point values are malformed");
             }
-            return new RoutingFloatValues(contents, values);
+            return new RoutingFloatValues(values);
         }
 
         internal string Format(double value)
@@ -38,41 +41,21 @@ internal sealed partial class EditorCommands
             if (!double.IsFinite(value))
                 throw new MissingRoutingFloatValue();
             var key = RoutingFloatKey.FromDouble(value);
-            if (Values.TryGetValue(key, out string? text))
+            if (values.TryGetValue(key, out string? text))
                 return text;
-            if (Marker is null)
+            if (baseline is not null)
                 throw new MissingRoutingFloatValue();
-            text = RoutingFormat($"{Marker}{Values.Count}@@@");
-            Values.Add(key, text);
+            text = FormatDelphiFloat(value);
+            values.Add(key, text);
             return text;
         }
 
-        internal void CopyTo(string directory)
+        internal void Write(string directory)
         {
-            if (Marker is null)
-            {
-                File.WriteAllBytes(Path.Combine(directory, FileName), Contents);
-                return;
-            }
-            File.WriteAllLines(Path.Combine(directory, "managed-float-keys.tsv"), Values.OrderBy(x => int.Parse(
-                x.Value[Marker.Length..^3], CultureInfo.InvariantCulture)).Select(x =>
-                RoutingFormat($"{x.Key.High}\t{x.Key.Low}\t{x.Key.Exponent}")));
-        }
-
-        internal RoutingFloatValues WithExactInteger(double value)
-        {
-            if (!double.IsFinite(value))
-                throw new MissingRoutingFloatValue();
-            var key = RoutingFloatKey.FromDouble(value);
-            if (Values.ContainsKey(key))
-                return this;
-            if (value != Math.Truncate(value) || Math.Abs(value) > 999_999_999_999_999)
-                throw new MissingRoutingFloatValue();
-            string token = ((long)value).ToString(CultureInfo.InvariantCulture);
-            var updated = new Dictionary<RoutingFloatKey, string>(Values) { [key] = token };
-            var rows = updated.Select(pair => RoutingFormat($"{pair.Key.High},{pair.Key.Low},{pair.Key.Exponent}\t{pair.Value}")).ToList();
+            var rows = values.Select(pair => RoutingFormat($"{pair.Key.High},{pair.Key.Low},{pair.Key.Exponent}\t{pair.Value}")).ToList();
             rows.Sort(CompareRoutingRows);
-            return new RoutingFloatValues(RoutingUtf8.GetBytes(Header + "\r\n" + string.Join("\r\n", rows) + "\r\n"), updated);
+            rows.Insert(0, Header);
+            File.WriteAllLines(Path.Combine(directory, FileName), rows);
         }
     }
 

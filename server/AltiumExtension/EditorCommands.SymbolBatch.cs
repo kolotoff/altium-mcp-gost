@@ -275,8 +275,12 @@ internal sealed partial class EditorCommands
         string name = component.GetState_LibReference();
         int placed = 0;
         process.PreProcess(library, "");
+        bool updating = false;
         try
         {
+            // The SchLib catalog needs the component transaction to register native Undo.
+            component.UpdatePart_PreProcess();
+            updating = true;
             foreach (var fields in records)
             {
                 if (ReadSymbolEdit(fields, name, problems) is not { } edit)
@@ -303,7 +307,15 @@ internal sealed partial class EditorCommands
         }
         finally
         {
-            process.PostProcess(library, "");
+            try
+            {
+                if (updating)
+                    component.UpdatePart_PostProcess();
+            }
+            finally
+            {
+                process.PostProcess(library, "");
+            }
         }
         library.GraphicallyInvalidate();
     }

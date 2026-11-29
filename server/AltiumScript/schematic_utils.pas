@@ -2286,12 +2286,8 @@ begin
     Result := (Pos('"success": true', R) > 0);
 end;
 
-// Redraw the library editor's current symbol. The editor draws it from a
-// picture built when the symbol became current, so objects added to it later
-// (new parameters, a shown comment) are not drawn. GraphicallyInvalidate,
-// Begin/EndModify on them, and making the same symbol current again all
-// leave them undrawn; making another symbol current and then this one again
-// rebuilds the picture. False when the library has no other symbol.
+// Refresh the current symbol in place to keep its native Undo entry.
+// Return False for a single-symbol library to retain the existing redraw advisory.
 function RedrawCurrentSymbol(Lib: ISch_Lib): Boolean;
 var
     Current : ISch_Component;
@@ -2319,8 +2315,8 @@ begin
         Result := False;
         Exit;
     end;
-    Lib.CurrentSchComponent := Other;
-    Lib.CurrentSchComponent := Current;
+    // Switching symbols discards the component transaction's Undo record.
+    Lib.Notify_FullUpdate;
     Lib.GraphicallyInvalidate;
 end;
 
@@ -2368,7 +2364,21 @@ begin
             Problems.Add('"' + JSONEscapeString(SymName + ': created, but not found again to set its properties') + '"');
         Exit;
     end;
-    ApplySymbolEdits(Lib, Comp, EditsList, Problems);
+    if EditsList.Count > 0 then
+    begin
+        SchServer.ProcessControl.PreProcess(Lib, '');
+        try
+            Comp.UpdatePart_PreProcess;
+            try
+                ApplySymbolEdits(Lib, Comp, EditsList, Problems);
+            finally
+                Comp.UpdatePart_PostProcess;
+            end;
+        finally
+            SchServer.ProcessControl.PostProcess(Lib, '');
+        end;
+        Lib.GraphicallyInvalidate;
+    end;
 end;
 
 // Both the active view and the schematic server must identify the target.
@@ -2535,9 +2545,7 @@ begin
         // Created symbols mark the library already; edits alone do not
         if (EditedCount > 0) then
             MarkDocumentModified(LibPathOfFocusedSchLib(0));
-        // Edits to the symbol on screen are not drawn until it is made current
-        // again. Only the current symbol needs it: the others are drawn afresh
-        // when selected.
+        // Refresh the current view without switching away from its Undo history.
         if EditsApplied then
         begin
             SymLib := SchServer.GetCurrentSchDocument;
@@ -3953,7 +3961,6 @@ begin
     Corner := SymbolBodyCorner(Comp);
     Placed := 0;
 
-    SchServer.ProcessControl.PreProcess(Lib, '');
     for i := 0 to Edits.Count - 1 do
     begin
         Line := Edits[i];
@@ -4158,8 +4165,6 @@ begin
                 Problems.Add('"' + JSONEscapeString(Comp.LibReference + ': no pin ' + PinNum + ' for ' + Kind) + '"');
         end;
     end;
-    SchServer.ProcessControl.PostProcess(Lib, '');
-    Lib.GraphicallyInvalidate;
 end;
 
 // The value of Key in a '|Key=Value|...|' record, or ''

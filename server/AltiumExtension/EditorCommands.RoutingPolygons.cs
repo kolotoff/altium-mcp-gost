@@ -8,7 +8,7 @@ namespace AltiumMcpSdk;
 
 internal sealed partial class EditorCommands
 {
-    private object RepourGuardedPolygons(JsonElement parameters, string requestId)
+    private object RepourGuardedPolygons(JsonElement parameters, string requestId, Action markNativeStarted)
     {
         string expected = StringParameter(parameters, "expected_board");
         string directory = GuardedOperationDirectory(parameters, expected);
@@ -16,11 +16,12 @@ internal sealed partial class EditorCommands
         if (!Guid.TryParseExact(snapshot, "N", out _))
             throw new CommandUnavailable("The guarded repour requires a valid snapshot ID");
         var server = PCB.GlobalVars.PCBServer ?? throw new CommandUnavailable("The PCB editor is unavailable");
-        var floats = ReadGuardedFloatValues(directory);
         var receipt = new RoutingBatchReceipt(directory, requestId);
         return ExecuteGuardedInspection(receipt, () =>
         {
+            var floats = ReadGuardedFloatValues(directory);
             var board = GuardedInspectionBoard(server, expected);
+            markNativeStarted();
             receipt.Status("started", 0);
             CheckRoutingBaseline(board, directory, floats);
             var view = RequireExactRoutingView(server, expected);
@@ -38,18 +39,8 @@ internal sealed partial class EditorCommands
                     after_child_count = after.Children, before_region_count = before.Regions, after_region_count = after.Regions
                 }
             };
-            try
-            {
-                ExportRoutingInventory(board, directory, snapshot, floats);
-                receipt.Status("complete_native_drc_not_checked", 0);
-            }
-            catch (MissingRoutingFloatValue)
-            {
-                ExportRoutingInventory(board, directory, snapshot, ProvisionalRoutingFloatValues(snapshot));
-                receipt.Status("native_repour_complete_inventory_pending", 0);
-                result["needs_routing_format"] = true;
-                result["snapshot_id"] = snapshot;
-            }
+            ExportRoutingInventory(board, directory, snapshot);
+            receipt.Status("complete_native_drc_not_checked", 0);
             return Success(result);
         });
     }
@@ -92,7 +83,7 @@ internal sealed partial class EditorCommands
         return (polygons, children, regions);
     }
 
-    private object EditGuardedPolygon(JsonElement parameters, string requestId)
+    private object EditGuardedPolygon(JsonElement parameters, string requestId, Action markNativeStarted)
     {
         string expected = StringParameter(parameters, "expected_board");
         string directory = GuardedOperationDirectory(parameters, expected);
@@ -100,11 +91,12 @@ internal sealed partial class EditorCommands
         if (snapshot.Length == 0)
             throw new CommandUnavailable("The guarded polygon requires a snapshot ID");
         var server = PCB.GlobalVars.PCBServer ?? throw new CommandUnavailable("The PCB editor is unavailable");
-        var floats = ReadGuardedFloatValues(directory);
         var receipt = new RoutingBatchReceipt(directory, requestId);
         return ExecuteGuardedInspection(receipt, () =>
         {
+            var floats = ReadGuardedFloatValues(directory);
             var board = GuardedInspectionBoard(server, expected);
+            markNativeStarted();
             receipt.Status("started", 0);
             CheckRoutingBaseline(board, directory, floats);
             string[] lines = File.ReadAllLines(Path.Combine(directory, "polygon.tsv"), RoutingUtf8);
@@ -164,10 +156,8 @@ internal sealed partial class EditorCommands
                     target.SetState_PolyHatchStyle(TPolyHatchStyle.ePolySolid);
                     target.SetState_PourOver(TPolygonPourOver.ePolygonPourOver_SameNet);
                     target.SetState_RemoveDead(true);
-                    floats = floats.WithExactInteger(target.GetState_IslandAreaThreshold());
                 }
 
-                floats = floats.WithExactInteger(0);
                 receipt.Status("polygon_mutation_attempted", 1);
                 receipt.MutationAttempted = true;
                 server.PreProcess();
@@ -199,9 +189,9 @@ internal sealed partial class EditorCommands
                     server.PostProcess();
                 }
                 receipt.CompletedRows = 1;
-                ExportRoutingInventory(board, directory, snapshot, floats);
+                var actualFloats = ExportRoutingInventory(board, directory, snapshot);
                 receipt.Status("complete_repour_and_native_drc_required", 1);
-                return Success(new { applied = true, polygon_definition = RoutingPolygonDefinition(target!, floats), repour_required = true, saved = false });
+                return Success(new { applied = true, polygon_definition = RoutingPolygonDefinition(target!, actualFloats), repour_required = true, saved = false });
             }
             finally
             {

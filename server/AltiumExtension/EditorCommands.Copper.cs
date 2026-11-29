@@ -16,8 +16,12 @@ internal sealed partial class EditorCommands
     private readonly record struct CopperLayer(TV6_Layer V6, V7_LayerBase V7);
     private sealed record CopperPlacement(char Kind, TObjectId ObjectId, IPCB_Net? Net,
         Action<IPCB_ServerInterface, IPCB_Primitive> Configure);
+    private sealed record CopperPour(CopperLayer Layer, IPCB_Net? Net, string Name, TPolyHatchStyle Hatch,
+        TPolygonPourOver PourOver, bool RemoveDead, bool RemoveIslands, double IslandArea,
+        bool RemoveNecks, int NeckWidth, int Grid, int TrackWidth, int ArcApproximation,
+        int PourIndex, bool Locked, bool ObeyCutouts, bool OptimalVoidRotation, PolySegment[] Segments);
 
-    private object PlaceCopper(JsonElement parameters)
+    private object PlaceCopper(JsonElement parameters, Action markNativeStarted)
     {
         string wanted = StringParameter(parameters, "board_path");
         if (wanted.Length == 0 && client.GetDXPWorkspace()?.DM_FocusedProject() is null)
@@ -39,12 +43,8 @@ internal sealed partial class EditorCommands
             throw new CommandUnavailable("The managed bridge could not read the PCB copper specification");
         }
 
-        // These mandatory polygon flags have no managed setters on Altium 26.11.
-        // Decline the entire batch before creating any of its earlier primitives.
-        if (lines.Any(line => line.StartsWith("G|", StringComparison.Ordinal)))
-            throw new CommandUnavailable("Use the DelphiScript bridge for exact polygon pour settings");
-
         var placements = new List<CopperPlacement>();
+        var pours = new List<CopperPour>();
         var problems = new List<string>();
         var usedNets = new Dictionary<string, IPCB_Net>(StringComparer.Ordinal);
         var layers = CopperElectricalLayers(board);
@@ -84,14 +84,24 @@ internal sealed partial class EditorCommands
             if (problem is null && netName.Length != 0 && !nets.TryGetValue(netKey, out net))
                 problem = $"net not found on the board: {netName}";
 
-            var placement = ReadCopperPlacement(lines, ref index, row, origin, layer, endLayer, net);
+            if (kind == 'G')
+            {
+                var pour = ReadCopperPour(lines, ref index, row, origin, layer, net);
+                if (problem is null)
+                    pours.Add(pour);
+            }
+            else
+            {
+                var placement = ReadCopperPlacement(lines, ref index, row, origin, layer, endLayer, net);
+                if (problem is null)
+                    placements.Add(placement);
+            }
             if (problem is not null)
             {
                 if (problems.Count < 20)
                     problems.Add($"line {line}: {problem}");
                 continue;
             }
-            placements.Add(placement);
             if (net is not null)
                 usedNets.TryAdd(netKey, net);
         }
@@ -102,10 +112,15 @@ internal sealed partial class EditorCommands
                 error = "Nothing was added: some records name a net or layer the board does not have",
                 problems
             });
-        if (placements.Count == 0)
+        if (placements.Count == 0 && pours.Count == 0)
             throw new CommandUnavailable("No supported PCB copper records were supplied");
 
+        foreach (var pour in pours)
+            CheckNativePolygonWrite(server, pour);
+
         var counts = new Dictionary<char, int>();
+        var placedPours = new List<IPCB_Polygon>(pours.Count);
+        markNativeStarted();
         server.PreProcess();
         try
         {
@@ -119,6 +134,10 @@ internal sealed partial class EditorCommands
                 IPCB_BoardHelper.DispatchMessage(board, board, null!, CopperBoardRegistration, primitive);
                 Increment(counts, placement.Kind);
             }
+            foreach (var pour in pours)
+                placedPours.Add(AddCopperPour(board, server, pour));
+            foreach (var polygon in placedPours)
+                polygon.Rebuild();
         }
         finally
         {
@@ -138,7 +157,13 @@ internal sealed partial class EditorCommands
             fills = counts.GetValueOrDefault('F'),
             regions = counts.GetValueOrDefault('R'),
             cutouts = counts.GetValueOrDefault('U'),
-            pours = Array.Empty<object>(),
+            pours = placedPours.Select(polygon => new
+            {
+                name = polygon.GetState_Name(),
+                layer = GeometryLayerName(polygon.GetState_Layer()),
+                poured_regions = PolygonChildren(polygon, [TObjectId.eRegionObject]).Count(),
+                hatch_tracks = PolygonChildren(polygon, PolygonHatchKinds).Count()
+            }).ToArray(),
             board = board.GetState_FileName()
         });
     }
@@ -209,8 +234,119 @@ internal sealed partial class EditorCommands
             "U" => 2,
             _ => 0
         };
-        if (fields == 0 || row.Length != fields)
+        // Older pour rows omit one or more trailing boolean flags (false in DelphiScript).
+        if (row[0] == "G" ? row.Length is < 15 or > 18 : fields == 0 || row.Length != fields)
             throw new CommandUnavailable("Unsupported or malformed PCB copper specification record");
+    }
+
+    private static CopperPour ReadCopperPour(string[] lines, ref int index, string[] row, CopperPoint origin,
+        CopperLayer layer, IPCB_Net? net)
+    {
+        var segments = new List<PolySegment>();
+        while (index + 1 < lines.Length && lines[index + 1].StartsWith("S|", StringComparison.Ordinal))
+        {
+            string[] fields = lines[++index].Split('|');
+            if (fields.Length != (fields[1] == "A" ? 9 : 4))
+                throw new CommandUnavailable("Invalid polygon segment in the PCB copper specification");
+            var vertex = CopperPosition(fields, 2, origin);
+            var segment = new PolySegment { Kind = TPolySegmentType.ePolySegmentLine, Vx = vertex.X, Vy = vertex.Y };
+            if (fields[1] == "A")
+            {
+                var center = CopperPosition(fields, 4, origin);
+                segment.Kind = TPolySegmentType.ePolySegmentArc;
+                segment.Cx = center.X;
+                segment.Cy = center.Y;
+                segment.Radius = CopperInteger(fields[6]);
+                segment.Angle1 = CopperInteger(fields[7]) / 1000.0;
+                segment.Angle2 = CopperInteger(fields[8]) / 1000.0;
+            }
+            segments.Add(segment);
+        }
+        if (segments.Count < 3)
+            throw new CommandUnavailable("The polygon specification requires at least three vertices");
+
+        return new(layer, net, row[3], (TPolyHatchStyle)CopperInteger(row[4]), (TPolygonPourOver)CopperInteger(row[5]),
+            row[6] == "1", row[7] == "1", CopperInteger(row[8]) * 1E5, row[9] == "1", CopperInteger(row[10]),
+            CopperInteger(row[11]), CopperInteger(row[12]), CopperInteger(row[13]), CopperInteger(row[14]),
+            row.Length > 15 && row[15] == "1", row.Length > 16 && row[16] == "1", row.Length > 17 && row[17] == "1",
+            segments.ToArray());
+    }
+
+    private static void CheckNativePolygonWrite(IPCB_ServerInterface server, CopperPour pour)
+    {
+        var detached = NewCopperPolygon(server);
+        try
+        {
+            var polygon = (IPCB_Polygon)detached;
+            ConfigureCopperPour(polygon, pour);
+            var native = NativePolygon(polygon);
+            native.SetState_ObeyPolygonCutout(pour.ObeyCutouts);
+            native.SetState_OptimalVoidRotation(pour.OptimalVoidRotation);
+            if (native.GetState_ObeyPolygonCutout() != pour.ObeyCutouts ||
+                native.GetState_OptimalVoidRotation() != pour.OptimalVoidRotation)
+                throw new CommandUnavailable("The installed SDK did not retain exact polygon pour flags");
+        }
+        catch (Exception error) when (IsUnavailablePcbInterface(error))
+        {
+            CSharpPlugin.SdkStartupLog.Write($"Polygon preflight failed: {error.Message}");
+            throw new CommandUnavailable("The installed SDK cannot configure this polygon pour");
+        }
+        finally
+        {
+            server.DestroyPCBObject(ref detached);
+        }
+    }
+
+    private static IPCB_Primitive NewCopperPolygon(IPCB_ServerInterface server) =>
+        server.PCBObjectFactory(TObjectId.ePolyObject, TDimensionKind.eNoDimension, TObjectCreationMode.eCreate_Default)
+        ?? throw new InvalidOperationException("Cannot create a native PCB polygon");
+
+    private static IPCB_Polygon AddCopperPour(IPCB_Board board, IPCB_ServerInterface server, CopperPour pour)
+    {
+        IPCB_Primitive? detached = NewCopperPolygon(server);
+        try
+        {
+            var polygon = (IPCB_Polygon)detached;
+            ConfigureCopperPour(polygon, pour);
+            var native = NativePolygon(polygon);
+            detached = null;
+            board.AddPCBObject(polygon);
+            IPCB_BoardHelper.DispatchMessage(board, board, null!, CopperBoardRegistration, polygon);
+            if (pour.PourIndex > 0)
+                polygon.SetState_PourIndex(pour.PourIndex);
+            polygon.SetState_PrimitiveLock(pour.Locked);
+            native.SetState_ObeyPolygonCutout(pour.ObeyCutouts);
+            native.SetState_OptimalVoidRotation(pour.OptimalVoidRotation);
+            return polygon;
+        }
+        finally
+        {
+            if (detached is not null)
+                server.DestroyPCBObject(ref detached);
+        }
+    }
+
+    private static void ConfigureCopperPour(IPCB_Polygon polygon, CopperPour pour)
+    {
+        polygon.SetState_Layer(pour.Layer.V6);
+        polygon.SetState_PolyHatchStyle(pour.Hatch);
+        WriteDirectPolygonVertices(polygon, pour.Segments);
+        if (pour.Net is not null)
+            polygon.SetState_Net(pour.Net);
+        polygon.SetState_PourOver(pour.PourOver);
+        polygon.SetState_RemoveDead(pour.RemoveDead);
+        polygon.SetState_RemoveIslandsByArea(pour.RemoveIslands);
+        polygon.SetState_IslandAreaThreshold(pour.IslandArea);
+        polygon.SetState_RemoveNarrowNecks(pour.RemoveNecks);
+        polygon.SetState_NeckWidthThreshold(pour.NeckWidth);
+        if (pour.Grid > 0)
+            polygon.SetState_Grid(pour.Grid);
+        if (pour.TrackWidth > 0)
+            polygon.SetState_TrackSize(pour.TrackWidth);
+        if (pour.ArcApproximation > 0)
+            polygon.SetState_ArcApproximation(pour.ArcApproximation);
+        if (pour.Name.Length != 0)
+            polygon.SetState_Name(pour.Name);
     }
 
     private static CopperPlacement ReadCopperPlacement(string[] lines, ref int index, string[] row, CopperPoint origin,

@@ -209,7 +209,7 @@ internal sealed partial class EditorCommands
         double.TryParse(value, NumberStyles.Float, CultureInfo.InvariantCulture, out double number) && double.IsFinite(number)
             ? number : throw new CommandUnavailable("Expected a finite PCB placement coordinate or angle");
 
-    private object PcbComponentPins(JsonElement parameters)
+    private object PcbComponentPins(JsonElement parameters, Action markNativeStarted)
     {
         if (client.GetDXPWorkspace()?.DM_FocusedProject() is null ||
             !parameters.TryGetProperty("designators", out var designators) ||
@@ -255,26 +255,33 @@ internal sealed partial class EditorCommands
                 {
                     TShape.eRounded => "Round",
                     TShape.eRectangular => "Rectangular",
+                    TShape.eOctagonal => "Octagonal",
+                    TShape.eRoundedRectangular => "Rounded Rectangular",
                     _ => throw new CommandUnavailable("This pad shape requires the DelphiScript display name")
                 };
                 pins.Add(new
                 {
                     name = pad.GetState_Name(),
                     net = NetName(pad),
-                    x = px,
-                    y = py,
-                    dx = Math.Round(localX * 10000) / 10000,
-                    dy = Math.Round(localY * 10000) / 10000,
-                    rotation = pad.GetState_Rotation(),
+                    x = ExactDelphiNumber(px),
+                    y = ExactDelphiNumber(py),
+                    dx = ExactDelphiNumber(Math.Round(localX * 10000) / 10000),
+                    dy = ExactDelphiNumber(Math.Round(localY * 10000) / 10000),
+                    rotation = ExactDelphiNumber(pad.GetState_Rotation()),
                     layer = LayerName(pad),
-                    width = EDP.Utils.CoordToMils(pad.GetState_XSizeOnLayer(layer)),
-                    height = EDP.Utils.CoordToMils(pad.GetState_YSizeOnLayer(layer)),
-                    hole_size = EDP.Utils.CoordToMils(pad.GetState_HoleSize()),
+                    width = ExactDelphiNumber(EDP.Utils.CoordToMils(pad.GetState_XSizeOnLayer(layer))),
+                    height = ExactDelphiNumber(EDP.Utils.CoordToMils(pad.GetState_YSizeOnLayer(layer))),
+                    hole_size = ExactDelphiNumber(EDP.Utils.CoordToMils(pad.GetState_HoleSize())),
                     shape
                 });
             }
-            components.Add(new { designator = ComponentDesignator(component), x, y, rotation, layer = LayerName(component), pins });
+            components.Add(new
+            {
+                designator = ComponentDesignator(component), x = ExactDelphiNumber(x), y = ExactDelphiNumber(y),
+                rotation = ExactDelphiNumber(rotation), layer = LayerName(component), pins
+            });
         }
+        markNativeStarted();
         return Success(components);
     }
 

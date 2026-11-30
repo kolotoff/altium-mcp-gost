@@ -4986,20 +4986,19 @@ async def query_objects(ctx: Context, expression: str, area: list = None, unit: 
     runs. Decimals take a dot. Quoted text is sent as written, units and
     commas included (InNet('D0,1'), Comment = '4.7uF 2.2mm').
 
-    The engine works through the selection, so the user's selection is
-    selected again afterwards, also after a query Altium could not
-    evaluate; objects of kinds the PCB Selection Filter (Properties panel)
-    leaves out cannot be selected by a script and stay unselected. The
-    managed expression manager requests selection only. The older PCB
-    process and script fallback clear the PCB Filter panel's applied filter.
+    The managed PCB data model evaluates the query while preserving the
+    user's selection and applied PCB Filter mask. On older SDKs and the
+    script fallback, evaluation uses the selection and can clear an applied
+    filter. Selection restoration on those paths requires the PCB Selection
+    Filter to allow each object's kind.
 
     Args:
         expression (str): The query.
         area (list): Only objects touching [x1, y1, x2, y2], from the board
             origin in unit. Default the whole board.
         unit (str): "mil" (default) or "mm", for area.
-        limit (int): How many objects to list in full, 0 to 1,000,000
-            (0 lists none); matched counts all.
+        limit (int): How many objects to list in Altium's enumeration order,
+            from 0 to 1,000,000. Zero lists none. matched counts all.
         board_path (str): Full path of the .PcbDoc; empty for the focused
             board, or the one the PCB tools last used.
 

@@ -1,0 +1,13 @@
+<Project>
+  <PropertyGroup Condition="'$(AltiumPcbQueryModel)' == '' And Exists('$(AltiumSystemDir)/Altium.Pcb.DataModel.Net.dll') And Exists('$(AltiumSystemDir)/Altium.Pcb.DataModel.Net.Wrappers.dll') And Exists('$(AltiumSystemDir)/Altium.PCBDataModel.Interfaces.dll')">
+    <AltiumPcbQueryModel>true</AltiumPcbQueryModel>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(AltiumPcbQueryModel)' == 'true'">
+    <DefineConstants>$(DefineConstants);ALTIUM_PCB_QUERY_MODEL</DefineConstants>
+  </PropertyGroup>
+  <ItemGroup Condition="'$(AltiumPcbQueryModel)' == 'true'">
+    <Reference Include="Altium.Pcb.DataModel.Net" HintPath="$(AltiumSystemDir)/Altium.Pcb.DataModel.Net.dll" Private="false" />
+    <Reference Include="Altium.Pcb.DataModel.Net.Wrappers" HintPath="$(AltiumSystemDir)/Altium.Pcb.DataModel.Net.Wrappers.dll" Private="false" />
+    <Reference Include="Altium.PCBDataModel.Interfaces" HintPath="$(AltiumSystemDir)/Altium.PCBDataModel.Interfaces.dll" Private="false" />
+  </ItemGroup>
+</Project>

@@ -40,6 +40,7 @@
     <AssemblyMetadata Include="AltiumMcpHotReloadModulePath" Value="$(HotReloadModulePath)" />
     <InternalsVisibleTo Include="AltiumMcpSdk.Impl" />
   </ItemGroup>
+  <Import Project="PcbQueryModel.props" Condition="'$(HotReloadModulePath)' == ''" />
   <Target Name="CheckAltiumSdk" BeforeTargets="ResolveAssemblyReferences">
     <Error Condition="!Exists('$(AltiumSystemDir)/Altium.SDK.dll') Or !Exists('$(AltiumSystemDir)/Altium.SDK.Interfaces.dll')"
            Text="Set AltiumSystemDir to the target Altium Designer installation's System directory." />

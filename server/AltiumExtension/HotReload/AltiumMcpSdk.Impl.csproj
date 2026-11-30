@@ -18,4 +18,5 @@
     <Compile Include="../EditorCommands*.cs;../DirectEditorDispatch.cs" />
     <AssemblyMetadata Include="AltiumMcpDevelopmentBuild" Value="$(HotReloadBuildLabel)" />
   </ItemGroup>
+  <Import Project="../PcbQueryModel.props" />
 </Project>

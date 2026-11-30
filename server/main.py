@@ -5094,10 +5094,12 @@ async def query_objects(ctx: Context, expression: str, area: list = None, unit: 
     commas included (InNet('D0,1'), Comment = '4.7uF 2.2mm').
 
     The managed PCB data model evaluates the query while preserving the
-    user's selection and applied PCB Filter mask. Older SDKs and the script
-    fallback collect matches through a temporary selection, preserve the
-    applied mask and restore the original native selection. A fallback query
-    can still clear the separate Dim display mode.
+    user's selection and PCB Filter display. In Dim mode, older SDKs and
+    the script fallback evaluate objects against a rule on a temporary
+    in-memory board, preserving the dimmed objects and native selection.
+    If neither board provides an expression manager, a compound comparison
+    can need an object-type guard, such as IsTrack And (Width > 6mil).
+    In Mask mode they restore the original mask and selection after querying.
 
     Args:
         expression (str): The query.
@@ -5105,7 +5107,8 @@ async def query_objects(ctx: Context, expression: str, area: list = None, unit: 
             origin in unit. Default the whole board.
         unit (str): "mil" (default) or "mm", for area.
         limit (int): How many objects to list in Altium's enumeration order,
-            from 0 to 1,000,000. Zero lists none. matched counts all.
+            from 0 to 1,000,000. The order and limited sample can vary with
+            the native query engine. Zero lists none. matched counts all.
         board_path (str): Full path of the .PcbDoc; empty for the focused
             board, or the one the PCB tools last used.
 
@@ -5125,7 +5128,8 @@ async def query_objects(ctx: Context, expression: str, area: list = None, unit: 
         return json.dumps({"success": False, "error": error or area_error})
     in_mm, in_mil, values = pcb_query.with_units(pcb_query.layer_arguments(expression))
     result, error = await _run_query("query_objects", {
-        "expr_mm": in_mm, "expr_mil": in_mil, "limit": int(limit), "area": box,
+        "expr_mm": in_mm, "expr_mil": in_mil, "dim_field": pcb_query.comparison_field(in_mm),
+        "limit": int(limit), "area": box,
         "board_path": long_path(board_path)})
     if result is None:
         return json.dumps({"success": False, "error": error})
@@ -5195,6 +5199,7 @@ async def which_rule(ctx: Context, object_a: str, object_b: str = "", rule_kind:
     b_mm, b_mil, _ = pcb_query.with_units(pcb_query.layer_arguments(object_b.strip()))
     result, error = await _run_query("which_rule", {
         "a_mm": a_mm, "a_mil": a_mil, "b_mm": b_mm, "b_mil": b_mil, "area_a": box_a, "area_b": box_b,
+        "dim_field_a": pcb_query.comparison_field(a_mm), "dim_field_b": pcb_query.comparison_field(b_mm),
         "rule_kind": kind, "board_path": long_path(board_path)})
     if result is None:
         return json.dumps({"success": False, "error": error})

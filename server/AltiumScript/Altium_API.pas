@@ -1135,12 +1135,13 @@ begin
     if CommandName = 'query_objects' then
         Result := QueryObjects(RequestText(RequestData, 'expr_mm', ''), RequestText(RequestData, 'expr_mil', ''),
                                StrToInt(RequestText(RequestData, 'limit', '200')), RequestText(RequestData, 'area', ''),
-                               StoreFile)
+                               StoreFile, RequestText(RequestData, 'dim_field', ''))
     else if CommandName = 'which_rule' then
         Result := WhichRule(RequestText(RequestData, 'a_mm', ''), RequestText(RequestData, 'a_mil', ''),
                             RequestText(RequestData, 'b_mm', ''), RequestText(RequestData, 'b_mil', ''),
                             RequestText(RequestData, 'rule_kind', 'clearance'),
-                            RequestText(RequestData, 'area_a', ''), RequestText(RequestData, 'area_b', ''), StoreFile)
+                            RequestText(RequestData, 'area_a', ''), RequestText(RequestData, 'area_b', ''), StoreFile,
+                            RequestText(RequestData, 'dim_field_a', ''), RequestText(RequestData, 'dim_field_b', ''))
     else
         Result := QueryRestore(StoreFile);
     ContextMode := RequestText(RequestData, 'query_journal_context', '');
@@ -1541,6 +1542,26 @@ begin
             break;
         end;
     end;
+end;
+
+// The PCB server can retain a board while another editor is visible.
+// A query can reuse its target only when the view and board both identify it.
+function ActiveQueryBoard(CommandName, Path: String): IPCB_Board;
+var
+    Doc   : IServerDocument;
+    Board : IPCB_Board;
+begin
+    Result := nil;
+    if (CommandName <> 'query_objects') and (CommandName <> 'which_rule') and
+       (CommandName <> 'query_restore') then Exit;
+    if (Path = '') or (Client.CurrentView = nil) then Exit;
+    Doc := Client.CurrentView.OwnerDocument;
+    if Doc = nil then Exit;
+    Path := UpperCase(NormalizePath(Path));
+    if (UpperCase(Doc.Kind) <> 'PCB') or (UpperCase(NormalizePath(Doc.FileName)) <> Path) then Exit;
+    Board := FocusedBoard(0);
+    if Board <> nil then
+        if UpperCase(NormalizePath(Board.FileName)) = Path then Result := Board;
 end;
 
 // Function to execute get output job containers
@@ -2183,6 +2204,8 @@ end;
 
 function ExecuteCommand(CommandName: String): String;
 var
+    BoardPath  : String;
+    QueryBoard : IPCB_Board;
     ViewHint   : String;
     HintIdx    : Integer;
     HintStart  : Integer;
@@ -2213,13 +2236,20 @@ begin
     // project: the command resolves and opens the named file itself.
     // A command that names its board acts on that board, never on whichever
     // one happens to have focus
-    if RequestBoardPath(RequestData) <> '' then
+    BoardPath := RequestBoardPath(RequestData);
+    if BoardPath <> '' then
     begin
-        FocusFailure := FocusBoardByPath(RequestBoardPath(RequestData));
-        if FocusFailure <> '' then
+        QueryBoard := ActiveQueryBoard(CommandName, BoardPath);
+        if QueryBoard <> nil then
+            RememberBoard(QueryBoard.FileName)
+        else
         begin
-            Result := 'ERROR: ' + FocusFailure;
-            Exit;
+            FocusFailure := FocusBoardByPath(BoardPath);
+            if FocusFailure <> '' then
+            begin
+                Result := 'ERROR: ' + FocusFailure;
+                Exit;
+            end;
         end;
     end
     else if not (((CommandName = 'get_output_job_containers') or
@@ -2524,6 +2554,7 @@ begin
         end
         else
         begin
+            if ActiveQueryBoard(RequestText(RequestData, 'command', ''), RequestBoardPath(RequestData)) <> nil then Exit;
             LastPath := '';
             if FileExists(StoreFile) then
             begin

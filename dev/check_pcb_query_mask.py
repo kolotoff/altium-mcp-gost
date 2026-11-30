@@ -1,17 +1,23 @@
-"""Verify that query_objects and which_rule preserve a native PCB Filter mask.
+"""Verify that query_objects and which_rule preserve PCB Filter highlighting.
 
     python -B dev/check_pcb_query_mask.py BOARD --backend script
     python -B dev/check_pcb_query_mask.py BOARD --backend older-sdk --implementation-build MVID
+    python -B dev/check_pcb_query_mask.py BOARD --backend script --display dim
 
 For older-sdk, activate a build compiled without the optional PCB data model
 and supply that implementation DLL's ModuleVersionId. Choose a board with at least two
 components and two distinct pads on the named component for a clearance check.
 The check opens a fresh copy under generated/, records evidence, and discards it.
+Script launches and viewport capture can activate Altium. With
+--foreground-only the check waits while another application has keyboard focus.
 """
 
 import argparse
 import asyncio
+import base64
+from collections import Counter
 from hashlib import sha256
+import io
 import json
 import os
 from pathlib import Path
@@ -22,6 +28,7 @@ from unittest.mock import patch
 from uuid import UUID, uuid4
 
 from mcp.shared.memory import create_connected_server_and_client_session
+from PIL import Image, ImageChops
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -35,6 +42,51 @@ def digest(path):
     return sha256(path.read_bytes()).hexdigest()
 
 
+def object_counts(answer):
+    # Enumeration order can vary. Preserve multiplicity so a duplicated
+    # polygon parent cannot hide a missing object.
+    return Counter(json.dumps(obj, sort_keys=True) for obj in answer["objects"])
+
+
+async def wait_for_editor_window(main, foreground_only):
+    while True:
+        hwnd, _ = main._altium_main_window()
+        if not hwnd or not main.win32gui.IsWindowEnabled(hwnd):
+            raise RuntimeError("Altium's editor is hidden, minimized or blocked by a dialog. Live verification stopped.")
+        if not foreground_only:
+            return
+        foreground = main.win32gui.GetForegroundWindow()
+        editor_pid = main.win32process.GetWindowThreadProcessId(hwnd)[1]
+        if foreground and main.win32process.GetWindowThreadProcessId(foreground)[1] == editor_pid:
+            return
+        await asyncio.sleep(0.5)
+
+
+def pixel_difference(first, second):
+    """Largest absolute RGB-channel difference at each viewport pixel."""
+    assert first.size == second.size, (first.size, second.size)
+    red, green, blue = ImageChops.difference(first, second).split()
+    return ImageChops.lighter(ImageChops.lighter(red, green), blue)
+
+
+def dim_pixel_groups(normal, alternate, target):
+    # Use opposite Dim queries with the same selection and camera. Pixels that
+    # keep their unfiltered colour in one query and change in the other prove
+    # that two different sets of objects are rendered at full brightness.
+    distinguishable = pixel_difference(alternate, target).point(lambda d: 255 if d >= 24 else 0)
+    groups = {}
+    for name, bright in (("undimmed", target), ("dimmed", alternate)):
+        unchanged = pixel_difference(normal, bright).point(lambda d: 255 if d <= 3 else 0)
+        group = ImageChops.multiply(distinguishable, unchanged)
+        assert group.histogram()[255] >= 100, f"Viewport has too few {name} witness pixels"
+        groups[name] = group
+    # Also cover objects dimmed by both expressions. They would otherwise
+    # be missing from the two groups that distinguish one query from another.
+    difference = ImageChops.lighter(pixel_difference(normal, target), pixel_difference(normal, alternate))
+    groups["filter-sensitive"] = difference.point(lambda d: 255 if d >= 12 else 0)
+    return groups
+
+
 async def check(args):
     source = args.board.resolve(strict=True)
     if source.suffix.lower() != ".pcbdoc" or args.pads[0] == args.pads[1]:
@@ -43,7 +95,7 @@ async def check(args):
         raise ValueError("Component and pad names must fit one PCB process parameter.")
     generated = ROOT / "generated"
     generated.mkdir(exist_ok=True)
-    run = Path(mkdtemp(prefix=f"pcb-query-mask-{args.backend}-", dir=generated))
+    run = Path(mkdtemp(prefix=f"pcb-query-{args.display}-{args.backend}-", dir=generated))
     print(f"Evidence in {run}", flush=True)
     path = run / f"{run.name}.PcbDoc"
     original_hash = digest(source)
@@ -71,6 +123,8 @@ if UpperCase(SbxNormPath(Board.FileName)) <> UpperCase(SbxNormPath({target})) th
 
     async with create_connected_server_and_client_session(main.mcp) as client:
         async def call(tool, *, expect_error=False, **params):
+            if tool != "get_altium_command_status":
+                await wait_for_editor_window(main, args.foreground_only)
             reply = await client.call_tool(tool, params)
             if reply.isError:
                 raise RuntimeError(reply.content)
@@ -89,13 +143,46 @@ if UpperCase(SbxNormPath(Board.FileName)) <> UpperCase(SbxNormPath({target})) th
             if state["pending"]:
                 raise RuntimeError(f"Unresolved Altium request {state}. Inspect {path} before cleanup.")
 
-        async def set_mask(apply, expression=None):
+        async def set_filter(apply, expression=None):
             expression = expression or "IsComponent And (Name = " + quote(args.component) + ")"
             params = {"Apply": "True", "Expr": expression, "Mask": "True", "Select": "False",
                       "Zoom": "False", "ClearExisting": "True"} if apply else {"Clear": "True"}
             setters = "\n".join(f"AddStringParameter({quote(k)}, {quote(v)});" for k, v in params.items())
+            command = f"ResetParameters;\n{setters}\nRunProcess('PCB:RunQuery');"
             actual = await script("var Board: IPCB_Board;\n" + guard +
-                                  f"ResetParameters;\n{setters}\nRunProcess('PCB:RunQuery'); ResultText := Board.FileName;")
+                                  command + "\nResultText := Board.FileName;")
+            assert actual and Path(actual) == path, actual
+
+        async def set_dim(kind, component, use_manager):
+            # Both controls use exactly one primitive kind plus one named component.
+            object_id = {"IsPad": "ePadObject", "IsTrack": "eTrackObject"}[kind]
+            if use_manager:
+                expr = f"{kind} Or (IsComponent And (Name = {quote(component)}))"
+                command = f"Board.GetExpressionManager.HighlightByExpression({quote(expr)}, Board, MkSet(eHighlight_Dim));"
+            else:
+                command = f"""
+Iter := Board.BoardIterator_Create;
+try
+    Iter.AddFilter_ObjectSet(MkSet({object_id}, eComponentObject));
+    Iter.AddFilter_AllLayers;
+    Iter.AddFilter_Method(eProcessAll);
+    Prim := Iter.FirstPCBObject;
+    while Prim <> nil do
+    begin
+        if Prim.ObjectId = {object_id} then Board.AddObjectToHighlightObjectList(Prim)
+        else if Prim.ObjectId = eComponentObject then
+        begin
+            Comp := Prim;
+            if Comp.Name.Text = {quote(component)} then Board.AddObjectToHighlightObjectList(Comp);
+        end;
+        Prim := Iter.NextPCBObject;
+    end;
+finally Board.BoardIterator_Destroy(Iter); end;
+Board.SetState_Navigate_HighlightObjectList(MkSet(eHighlight_Dim), True);
+"""
+            actual = await script("var Board: IPCB_Board; Iter: IPCB_BoardIterator; Prim: IPCB_Primitive; Comp: IPCB_Component;\n" +
+                                  guard + "ResetParameters; AddStringParameter('Clear', 'True'); RunProcess('PCB:RunQuery');\n" +
+                                  command + "\nResultText := Board.FileName;")
             assert actual and Path(actual) == path, actual
 
         async def witness(label, select_components=()):
@@ -104,8 +191,18 @@ if UpperCase(SbxNormPath(Board.FileName)) <> UpperCase(SbxNormPath({target})) th
             # catches selected objects outside these kinds.
             names = " or ".join(f"(Comp.Name.Text = {quote(name)})" for name in select_components)
             seed = f"if {names} then Board.SelectedObjects_Add(Comp);" if names else ""
+            dim_header = ""
+            check_parser = ""
+            if args.display == "dim":
+                dim_header = "IntToStr(Board.Highlight_StateID) + #13#10 + ParserState + #13#10 +"
+                check_parser = """ParserState := 'unsupported';
+try
+    Manager := Board.GetExpressionManager;
+    if Manager <> nil then ParserState := IntToStr(Ord(Manager.IsExpressionValid('All', Board, Row, Col, Detail)));
+except ParserState := 'unsupported'; end;"""
             raw = await script("""
 var Board: IPCB_Board; Iter: IPCB_BoardIterator; Prim: IPCB_Primitive; Comp: IPCB_Component;
+    Row, Col: Integer; Detail, ParserState: String; Manager: Variant;
 """ + guard + ("Board.SelectedObjects_Clear;\n" if names else "") + f"""
 Iter := Board.BoardIterator_Create;
 try
@@ -129,11 +226,15 @@ try
 finally
     Board.BoardIterator_Destroy(Iter);
 end;
+{check_parser}
 ResultText := IntToStr(Board.Highlight_GetMode) + #13#10 +
               IntToStr(Board.SelectecObjectCount) + #13#10 +
-              IntToStr(Board.XOrigin) + '|' + IntToStr(Board.YOrigin) + #13#10 + List1.Text;
+              IntToStr(Board.XOrigin) + '|' + IntToStr(Board.YOrigin) + #13#10 + {dim_header} List1.Text;
 """)
             mode, count, origin, *rows = raw.splitlines()
+            highlight_id = int(rows.pop(0)) if args.display == "dim" else None
+            parser_state = rows.pop(0) if args.display == "dim" else "unsupported"
+            parser_ok = None if parser_state == "unsupported" else bool(int(parser_state))
             parts = [row[2:].rsplit("|", 5) for row in rows if row.startswith("C|")]
             copper = dict(row[2:].split("|", 1) for row in rows if row.startswith("P|"))
             flags = {name: [int(direct), int(enabled)] for name, direct, enabled, _, _, _ in parts}
@@ -142,7 +243,11 @@ ResultText := IntToStr(Board.Highlight_GetMode) + #13#10 +
             state = {"highlight_mode": int(mode), "mask_flags": flags, "pad_track_via_flags": copper,
                      "board_origin": [int(value) for value in origin.split("|")], "component_positions": positions,
                      "selected_components": selected, "selected_count": int(count)}
-            save(label, state)
+            if args.display == "dim":
+                state["native_parser_accepts_all"] = parser_ok
+            # A backend can reconstruct the same rendered highlight with a new ID.
+            save(label, {**state, "highlight_state_id": highlight_id} if highlight_id is not None else state)
+            assert parser_ok is not False, f"Active board no longer accepts 'All' after {label}"
             assert len(flags) == len(parts), "The board must have unique component designators."
             assert copper and len(copper) + len(parts) == len(rows)
             return state
@@ -237,8 +342,8 @@ ResultText := Doc.FileName;
             objects = controls["query_objects"]
             assert objects["matched"] == len(flags) and {o["name"] for o in objects["objects"]} == set(flags)
             assert "distance_mils" in controls["which_rule"]
-            try:
-                await set_mask(True)
+            async def check_mask():
+                await set_filter(True)
                 masked = await witness("before-masked", [args.component])
                 assert masked["highlight_mode"] == 2
                 expected = {name: [1, 1] if name == args.component else [0, 0] for name in flags}
@@ -253,7 +358,7 @@ ResultText := Doc.FileName;
                 for label, tool in (("masked-query", "query_objects"), ("sequential-rule", "which_rule"),
                                     ("standalone-rule", "which_rule")):
                     if label == "standalone-rule":
-                        await set_mask(True)
+                        await set_filter(True)
                         assert await witness("reapplied-mask", [args.component]) == masked
                     result = await query(label, tool, cases[tool])
                     assert await witness("after-" + label) == masked
@@ -285,17 +390,129 @@ ResultText := Doc.FileName;
                 assert await witness("after-mixed-rule") == mixed
                 assert await call("get_pcb_rules") == original_rules
                 for label, expression in (("empty", "IsComponent And Not IsComponent"), ("all", "All")):
-                    await set_mask(True, expression)
+                    await set_filter(True, expression)
                     edge = await witness(label + "-mask", pair)
                     assert edge["highlight_mode"] == 2 and edge["selected_components"] == pair and edge["selected_count"] == 2
                     expected_flags = [0, 0] if label == "empty" else [1, 1]
                     assert all(flags == expected_flags for flags in edge["mask_flags"].values())
                     result = await query(label + "-mask-query", "query_objects", {"expression": "All", "limit": 0})
                     assert result == domain["All"] and await witness("after-" + label + "-mask") == edge
+
+            async def check_dim():
+                other = "D2" if "D2" in flags and args.component != "D2" else next(n for n in flags if n != args.component)
+                pair = sorted([args.component, other])
+                rectangles = []
+                predicates = {
+                    "pours": (("poured-regions", "IsRegion And InPolygon"),
+                              ("pours-and-regions", "IsPoly Or (IsRegion And InPolygon)")),
+                    "field-comparisons": (("hole-size", "HoleSize > 0"), ("reverse-hole-size", "0 < HoleSize"),
+                                          ("width", "Width > 0.25")),
+                }
+                baselines = {}
+                for cases_in_group in predicates.values():
+                    for label, expr in cases_in_group:
+                        params = {"expression": expr, "limit": 2000}
+                        baselines[label] = (params, await query("unmasked-" + label, "query_objects", params))
+
+                async def screenshot(label, zoom=False):
+                    # The preceding native witness already checked the full path.
+                    # Capture that viewport in place instead of refocusing it.
+                    params = {"target": "document"}
+                    if zoom:
+                        params["target"] = "document:" + str(path)
+                        params["zoom_to"] = sorted(flags)
+                    for attempt in range(3):
+                        await wait_for_editor_window(main, args.foreground_only)
+                        reply = await client.call_tool("get_screenshot", params)
+                        meta = json.loads(reply.content[0].text)
+                        assert not reply.isError and meta["success"], meta
+                        if zoom:
+                            assert Path(meta["document"]) == path, meta
+                        assert meta["captured_document"] == path.name, meta
+                        assert not meta["blank"] and not meta["switched_document"], meta
+                        if meta["foreground_confirmed"]:
+                            break
+                        save(f"{label}-unconfirmed-{attempt + 1}", meta)
+                        await asyncio.sleep(0.3)
+                    assert meta["foreground_confirmed"], meta
+                    assert not rectangles or meta["rect"] == rectangles[0], "Viewport moved during Dim verification"
+                    rectangles.append(meta["rect"])
+                    data = base64.b64decode(next(block.data for block in reply.content if block.type == "image"))
+                    (run / (label + ".png")).write_bytes(data)
+                    save(label + "-viewport", meta)
+                    with Image.open(io.BytesIO(data)) as image:
+                        return image.convert("RGB")
+
+                initial = await witness("before-dim", pair)
+                assert initial["highlight_mode"] == 0 and initial["selected_components"] == pair and initial["selected_count"] == 2
+                normal = await screenshot("undimmed", zoom=True)
+                assert await witness("after-zoom") == initial
+                await set_dim("IsPad", other, use_manager=False)
+                alternative = await witness("alternate-dim", pair)
+                assert alternative["highlight_mode"] == 1 and alternative["selected_components"] == pair
+                alternate = await screenshot("alternate-dim")
+                await set_dim("IsTrack", args.component, use_manager=initial["native_parser_accepts_all"] is True)
+                expected = await witness("dim", pair)
+                assert expected["highlight_mode"] == 1 and expected["selected_components"] == pair
+                assert expected["selected_count"] == 2
+                target_image = await screenshot("dim")
+                groups = dim_pixel_groups(normal, alternate, target_image)
+                for name, group in groups.items():
+                    group.save(run / f"dim-{name}-pixels.png")
+
+                async def check_render(label):
+                    assert await witness("after-" + label) == expected
+                    # A dismissed native dialog can still cover the viewport
+                    # in a compositor frame. Keep failed frames as evidence.
+                    for attempt in range(3):
+                        suffix = "" if attempt == 0 else f"-retry-{attempt}"
+                        rendered = await screenshot("after-" + label + suffix)
+                        changed = pixel_difference(target_image, rendered).point(lambda d: 255 if d > 6 else 0)
+                        counts = {name: {"pixels": group.histogram()[255],
+                                         "changed": ImageChops.multiply(changed, group).histogram()[255]}
+                                  for name, group in groups.items()}
+                        if all(s["changed"] <= s["pixels"] // 1000 for s in counts.values()):
+                            save(label + "-comparison", counts)
+                            return
+                        save(label + f"-comparison-attempt-{attempt + 1}", counts)
+                        await asyncio.sleep(0.5)
+                    raise AssertionError((label, counts))
+
+                result = await query("dim-query", "query_objects", {"expression": "All", "limit": 0})
+                assert result == domain["All"]
+                await check_render("dim-query")
+                for group, cases_in_group in predicates.items():
+                    for label, _ in cases_in_group:
+                        params, baseline = baselines[label]
+                        found = await query("dim-" + label, "query_objects", params)
+                        assert (found["matched"], found["by_kind"]) == (baseline["matched"], baseline["by_kind"])
+                        if found["matched"] <= params["limit"]:
+                            assert object_counts(found) == object_counts(baseline)
+                    await check_render("dim-" + group)
+                assert await query("dim-rule", "which_rule", cases["which_rule"]) == controls["which_rule"]
+                await check_render("dim-rule")
+                selected = await query("dim-selected", "query_objects", {"expression": "IsSelected"})
+                assert selected["matched"] == 2 and sorted(item["name"] for item in selected["objects"]) == pair
+                await check_render("dim-selected")
+                for label, tool, params, diagnostic in (
+                    ("dim-invalid-query", "query_objects", {"expression": "IsPad And (Name = 'x'"}, "expression"),
+                    ("dim-invalid-type", "query_objects", {"expression": "Name = 1"}, "expression"),
+                    ("dim-invalid-rule-type", "which_rule", {**cases["which_rule"], "object_b": "Name = 1"}, "expression"),
+                    ("dim-invalid-rule", "which_rule", {**cases["which_rule"], "object_b": "IsComponent"}, "exactly one object"),
+                ):
+                    error = await query(label, tool, params, expect_error=True)
+                    assert diagnostic in error["error"].lower(), error
+                    await check_render(label)
+
+            try:
+                if args.display == "dim":
+                    await check_dim()
+                else:
+                    await check_mask()
                 assert (await call("list_open_documents"))["documents"] == opened_docs
             finally:
                 await idle()
-                await set_mask(False)
+                await set_filter(False)
                 cleared = await witness("cleared")
                 assert cleared["highlight_mode"] == 0 and cleared["mask_flags"] == flags
         finally:
@@ -326,7 +543,8 @@ ResultText := 'done';
                              "documents_restored": final_docs == original_docs, "channel_idle": True})
             assert final_docs == original_docs
             assert source_hash == copy_hash == original_hash
-    print("Both public queries preserved the PCB Filter mask and native selection.")
+    display = "the PCB Filter mask" if args.display == "mask" else "PCB Filter Dim mode"
+    print(f"Both public queries preserved {display} and native selection.")
 
 
 if __name__ == "__main__":
@@ -335,6 +553,9 @@ if __name__ == "__main__":
     parser.add_argument("--component", default="D1")
     parser.add_argument("--pads", nargs=2, default=("1", "2"))
     parser.add_argument("--backend", choices=("managed", "older-sdk", "script"), default="managed")
+    parser.add_argument("--display", choices=("mask", "dim"), default="mask")
+    parser.add_argument("--foreground-only", action="store_true",
+                        help="Wait for Altium to have keyboard focus before each editor operation.")
     parser.add_argument("--implementation-build", type=UUID, help="Expected managed implementation ModuleVersionId")
     args = parser.parse_args()
     if args.backend == "older-sdk" and not args.implementation_build:

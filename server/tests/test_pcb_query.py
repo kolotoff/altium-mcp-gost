@@ -19,6 +19,17 @@ from pcb_query import (area_text, bare_numbers, check, check_limit, check_rule_k
 
 
 class UnitsTest(unittest.TestCase):
+    def test_comparison_field_requires_one_complete_comparison(self):
+        for expression, field in [
+            (" ((Width >= -2.5e-3)) ", "Width"), ("HoleSize > 0.25mm", "HoleSize"),
+            ("((0 < HoleSize))", "HoleSize"), ("'O''Brien' = Name", "Name"),
+            ("Name <> 'O''Brien (>0)'", "Name"), ("Name = 1", "Name"),
+            ("(HoleSize > 0) Or (Width > 0)", ""), ("Name = 'x' Or All", ""),
+            ("(Width > 0", ""), ("Width > OtherWidth", ""), ("IsSelected", ""),
+        ]:
+            with self.subTest(expression=expression):
+                self.assertEqual(pcb_query.comparison_field(with_units(expression)[0]), field)
+
     def test_values_are_written_in_both_units(self):
         mm, mil, found = with_units("IsVia And (HoleSize > 15mil) And (Size < 0.6mm)")
         self.assertEqual(mm, "IsVia And (HoleSize > 0.381) And (Size < 0.6)")

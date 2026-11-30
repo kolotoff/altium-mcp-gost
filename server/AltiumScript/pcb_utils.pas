@@ -15661,7 +15661,7 @@ end;
 
 // Older hosts can still evaluate the expression through PCB:RunQuery if
 // they do not expose the parser. The server watches that path for dialogs.
-function QuerySyntaxError(Board: IPCB_Board; Expr: String; var Manager: Variant): String;
+function QuerySyntaxError(Provider, Board: IPCB_Board; Expr: String; var Manager: Variant): String;
 var
     Row, Col : Integer;
     Detail : String;
@@ -15669,7 +15669,7 @@ begin
     Result := '';
     Manager := nil;
     try
-        Manager := Board.GetExpressionManager;
+        Manager := Provider.GetExpressionManager;
         if Manager = nil then Exit;
         if not Manager.IsExpressionValid(Expr, Board, Row, Col, Detail) then
         begin
@@ -15724,14 +15724,248 @@ begin
     RunProcess('PCB:RunQuery');
 end;
 
-// The objects Expr matches, in Found; the selection is left empty.
-function RunBoardQuery(Board: IPCB_Board; Expr: String; Found: TInterfaceList): String;
+procedure QueryCollectRuleMatches(Board: IPCB_Board; Rule: IPCB_Rule; Found: TInterfaceList);
+var
+    Iterator : IPCB_BoardIterator;
+    Prim, Parent : IPCB_Primitive;
+    PolygonAddresses : TStringList;
+    RegionParents : TInterfaceList;
+    Address : String;
+    i : Integer;
+begin
+    PolygonAddresses := TStringList.Create;
+    RegionParents := TInterfaceList.Create;
+    try
+        PolygonAddresses.Sorted := True;
+        Iterator := Board.BoardIterator_Create;
+        try
+            Iterator.SetState_FilterAll;
+            Iterator.AddFilter_AllLayers;
+            Iterator.AddFilter_Method(eProcessAll);
+            Prim := Iterator.FirstPCBObject;
+            while Prim <> nil do
+            begin
+                if Rule.CheckUnaryScope(Prim) then
+                begin
+                    Found.Add(Prim);
+                    if Prim.ObjectId = ePolyObject then
+                        PolygonAddresses.Add(IntToStr(Prim.I_ObjectAddress))
+                    else if Prim.ObjectId = eRegionObject then
+                        if Prim.InPolygon then
+                        begin
+                            Parent := Prim.Polygon;
+                            if Parent <> nil then RegionParents.Add(Parent);
+                        end;
+                end;
+                Prim := Iterator.NextPCBObject;
+            end;
+        finally
+            Board.BoardIterator_Destroy(Iterator);
+        end;
+        // The PCB Filter also includes the pour of each matching poured region.
+        for i := 0 to RegionParents.Count - 1 do
+        begin
+            Parent := RegionParents.Items[i];
+            Address := IntToStr(Parent.I_ObjectAddress);
+            if PolygonAddresses.IndexOf(Address) < 0 then
+            begin
+                PolygonAddresses.Add(Address);
+                Found.Add(Parent);
+            end;
+        end;
+    finally
+        RegionParents.Free;
+        PolygonAddresses.Free;
+    end;
+end;
+
+function QueryScopeCoversBoard(Board: IPCB_Board; Rule, FieldRule: IPCB_Rule): Boolean;
+var
+    Iterator : IPCB_BoardIterator;
+    Prim : IPCB_Primitive;
+begin
+    Result := False;
+    Iterator := Board.BoardIterator_Create;
+    try
+        Iterator.SetState_FilterAll;
+        Iterator.AddFilter_AllLayers;
+        Iterator.AddFilter_Method(eProcessAll);
+        Prim := Iterator.FirstPCBObject;
+        while Prim <> nil do
+        begin
+            if not Rule.CheckUnaryScope(Prim) then
+            begin
+                if FieldRule = nil then Exit;
+                if FieldRule.CheckUnaryScope(Prim) then Exit;
+            end;
+            Prim := Iterator.NextPCBObject;
+        end;
+        Result := True;
+    finally
+        Board.BoardIterator_Destroy(Iterator);
+    end;
+end;
+
+function QueryIsFieldName(Field: String): Boolean;
+const
+    Letters = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz_';
+var
+    i : Integer;
+begin
+    Result := False;
+    if Field = '' then Exit;
+    if Pos(Field[1], Letters) = 0 then Exit;
+    for i := 2 to Length(Field) do
+        if Pos(Field[i], Letters + '0123456789') = 0 then Exit;
+    Result := True;
+end;
+
+// Rule predicates return false for both unsupported fields and failed
+// comparisons. For a single field/literal comparison, test field availability
+// on precisely those objects where evaluation did not produce a boolean.
+function QueryCheckScopeCoverage(Board, Scratch: IPCB_Board; Rule: IPCB_Rule; Expr, Field: String): String;
+var
+    FieldRule : IPCB_Rule;
+    Attached : Boolean;
+begin
+    Result := '';
+    FieldRule := nil;
+    Attached := False;
+    try
+        if not QueryIsFieldName(Field) then Field := '';
+        if Field <> '' then
+            if not Rule.CheckExpression(Field + ' = ' + Field) then Field := '';
+        if Field <> '' then
+        begin
+            FieldRule := PCBServer.PCBRuleFactory(eRule_MaxMinWidth);
+            if FieldRule = nil then
+            begin
+                Result := 'Could not create a rule to check PCB field availability';
+                Exit;
+            end;
+            FieldRule.Name := 'MCP field availability';
+            FieldRule.Scope1Expression := Field + ' = ' + Field;
+            Scratch.AddPCBObject(FieldRule);
+            Attached := True;
+        end;
+        // A successful boolean evaluation reaches the right side of Or when
+        // false. A failed or inapplicable expression aborts before that point.
+        Rule.Scope1Expression := '(' + Expr + ') Or All';
+        Scratch.InvalidateScopeTester;
+        Scratch.ValidateScopeTester;
+        if not QueryScopeCoversBoard(Board, Rule, FieldRule) then
+        begin
+            if FieldRule <> nil then
+                Result := 'The native PCB query could not evaluate the expression on ' + Field + '. Check the value type.'
+            else
+                Result := 'In PCB Filter Dim mode this installation cannot distinguish an expression error from an inapplicable field. Qualify fields by object type, for example IsPad And (HoleSize > 0).';
+        end;
+    finally
+        if FieldRule <> nil then
+        begin
+            if Attached or FieldRule.GetState_InBoard then Scratch.RemovePCBObject(FieldRule);
+            PCBServer.DestroyPCBObject(FieldRule);
+        end;
+    end;
+end;
+
+// Compile the scope on an in-memory library board. Its rule can test live
+// primitives without using the live board's selection or highlight list.
+function QueryDimmedBoard(Board: IPCB_Board; Expr, Field: String; Found: TInterfaceList; Manager: Variant): String;
+var
+    Lib : IPCB_Library;
+    Scratch : IPCB_Board;
+    Rule : IPCB_Rule;
+    Attached : Boolean;
+    Count : Integer;
+begin
+    Result := '';
+    Lib := PCBServer.CreatePCBLibrary;
+    if Lib = nil then
+    begin
+        Result := 'Could not create a board to evaluate the PCB expression';
+        Exit;
+    end;
+    try
+        Scratch := Lib.Board;
+        if Scratch = nil then
+        begin
+            Result := 'The temporary library has no PCB board';
+            Exit;
+        end;
+        if Scratch.I_ObjectAddress = Board.I_ObjectAddress then
+        begin
+            Result := 'Could not isolate the PCB expression from the dimmed board';
+            Exit;
+        end;
+        if Manager = nil then
+        begin
+            Result := QuerySyntaxError(Scratch, Board, Expr, Manager);
+            if Result <> '' then Exit;
+        end;
+        if Manager <> nil then
+        begin
+            // Evaluate against the source board so the public watcher receives
+            // native errors without changing the editor's highlight or selection.
+            Count := 0;
+            if not Manager.ExecRuleExpression(Expr, Board, eRule_MaxMinWidth, Count) then
+            begin
+                Result := 'The native PCB query engine could not evaluate the expression.';
+                Exit;
+            end;
+        end;
+        Rule := PCBServer.PCBRuleFactory(eRule_MaxMinWidth);
+        if Rule = nil then
+        begin
+            Result := 'Could not create a rule to evaluate the PCB expression';
+            Exit;
+        end;
+        Attached := False;
+        try
+            Rule.Scope1Expression := Expr;
+            Scratch.AddPCBObject(Rule);
+            Attached := True;
+            Scratch.InvalidateScopeTester;
+            Scratch.ValidateScopeTester;
+            if Manager = nil then
+            begin
+                // Rule.IsValid binds the editor's parser to this temporary board.
+                try
+                    if not Rule.CheckExpression(Expr) then
+                        Result := 'Altium could not evaluate the PCB query expression: ' + Expr;
+                except
+                    Result := 'This installation could not validate the PCB query expression on a dimmed board: ' + ExceptionMessage;
+                end;
+                if Result <> '' then Exit;
+                Result := QueryCheckScopeCoverage(Board, Scratch, Rule, Expr, Field);
+                if Result <> '' then Exit;
+                Rule.Scope1Expression := Expr;
+                Scratch.InvalidateScopeTester;
+                Scratch.ValidateScopeTester;
+            end;
+            QueryCollectRuleMatches(Board, Rule, Found);
+        finally
+            // AddPCBObject may raise after transferring ownership to the board.
+            if Attached or Rule.GetState_InBoard then Scratch.RemovePCBObject(Rule);
+            PCBServer.DestroyPCBObject(Rule);
+        end;
+    finally
+        PCBServer.DestroyPCBLibrary(Lib);
+    end;
+end;
+
+function RunBoardQuery(Board: IPCB_Board; Expr, Field: String; Found: TInterfaceList; Dimmed: Boolean): String;
 var
     Manager : Variant;
     i : Integer;
 begin
-    Result := QuerySyntaxError(Board, Expr, Manager);
+    Result := QuerySyntaxError(Board, Board, Expr, Manager);
     if Result <> '' then Exit;
+    if Dimmed then
+    begin
+        Result := QueryDimmedBoard(Board, Expr, Field, Found, Manager);
+        Exit;
+    end;
     Board.SelectedObjects_Clear;
     try
         if Manager <> nil then Manager.HighlightByExpression(Expr, Board, MkSet(eHighlight_Select))
@@ -15833,8 +16067,7 @@ begin
         if not QuerySelectionMatches(Board, Addresses) then Result := -2;
         if Mode >= 0 then
         begin
-            // Dim controls rendering independently of the PCB Filter mask.
-            // Keep the unrestricted query's existing dim behavior.
+            // Earlier script versions saved selection alone for Dim.
             if Mode <> 1 then
                 if Board.Highlight_GetMode <> Mode then Result := -2;
             if Mode = 2 then
@@ -15986,6 +16219,8 @@ begin
         Result := QueryStateError(Board, -4);
         Exit;
     end;
+    // Dim queries read the live board through a rule on a separate board.
+    if Mode = 1 then Exit;
     Lines := TStringList.Create;
     try
         Lines.Add(Board.FileName);
@@ -16053,7 +16288,7 @@ end;
 
 // 'mm' or 'mil': how the engine reads bare numbers on this board, from a via
 // hole or a track width it must find again; '' when the board has neither
-function QueryUnit(Board: IPCB_Board): String;
+function QueryUnit(Board: IPCB_Board; Dimmed: Boolean; var QueryError: String): String;
 var
     Iterator : IPCB_BoardIterator;
     Prim     : IPCB_Primitive;
@@ -16062,6 +16297,7 @@ var
     Size     : Integer;
 begin
     Result := '';
+    QueryError := '';
     Iterator := Board.BoardIterator_Create;
     Iterator.AddFilter_ObjectSet(MkSet(eViaObject, eTrackObject));
     Iterator.AddFilter_LayerSet(AllLayers);
@@ -16081,13 +16317,15 @@ begin
     end;
     Found := TInterfaceList.Create;
     try
-        RunBoardQuery(Board, Kind + ' And (' + Prop + ' > ' + QueryNumber(CoordToMMs(Size) * 0.999) +
-                      ') And (' + Prop + ' < ' + QueryNumber(CoordToMMs(Size) * 1.001) + ')', Found);
+        QueryError := RunBoardQuery(Board, Kind + ' And (' + Prop + ' > ' + QueryNumber(CoordToMMs(Size) * 0.999) +
+                      ') And (' + Prop + ' < ' + QueryNumber(CoordToMMs(Size) * 1.001) + ')', '', Found, Dimmed);
+        if QueryError <> '' then Exit;
         if Found.Count > 0 then Result := 'mm'
         else
         begin
-            RunBoardQuery(Board, Kind + ' And (' + Prop + ' > ' + QueryNumber(CoordToMils(Size) * 0.999) +
-                          ') And (' + Prop + ' < ' + QueryNumber(CoordToMils(Size) * 1.001) + ')', Found);
+            QueryError := RunBoardQuery(Board, Kind + ' And (' + Prop + ' > ' + QueryNumber(CoordToMils(Size) * 0.999) +
+                          ') And (' + Prop + ' < ' + QueryNumber(CoordToMils(Size) * 1.001) + ')', '', Found, Dimmed);
+            if QueryError <> '' then Exit;
             if Found.Count > 0 then Result := 'mil';
         end;
     finally
@@ -16248,7 +16486,7 @@ end;
 // written in mm and in mil; the one in the engine's unit is run. Area keeps
 // the objects touching it. StoreFile keeps the user's selection while the
 // queries run.
-function QueryObjects(ExprMM: String; ExprMil: String; Limit: Integer; Area: String; StoreFile: String): String;
+function QueryObjects(ExprMM: String; ExprMil: String; Limit: Integer; Area, StoreFile, Field: String): String;
 var
     Board : IPCB_Board;
     Found, Saved, Members : TInterfaceList;
@@ -16278,12 +16516,17 @@ begin
             Exit;
         end;
         try
-            Units := QueryUnit(Board);
-            if Units = 'mil' then Expr := ExprMil else Expr := ExprMM;
-            Expr := QueryLayerNames(Board, Expr);
-            QueryError := RunBoardQuery(Board, Expr, Found);
+            RestoreStatus := 0;
+            Units := QueryUnit(Board, Mode = 1, QueryError);
+            if QueryError = '' then
+            begin
+                if Units = 'mil' then Expr := ExprMil else Expr := ExprMM;
+                Expr := QueryLayerNames(Board, Expr);
+                QueryError := RunBoardQuery(Board, Expr, Field, Found, Mode = 1);
+            end;
         finally
-            RestoreStatus := QueryApplySavedState(Board, QuerySelectionFile(Board, StoreFile), Saved, Members, Mode);
+            if Mode <> 1 then
+                RestoreStatus := QueryApplySavedState(Board, QuerySelectionFile(Board, StoreFile), Saved, Members, Mode);
         end;
         if RestoreStatus < -1 then QueryError := QueryStateError(Board, RestoreStatus);
         if QueryError <> '' then
@@ -16387,7 +16630,7 @@ end;
 // them, and whether they pass it. ExprB is empty for a one-object kind.
 // AreaA and AreaB keep the objects touching them. StoreFile keeps the user's
 // selection while the queries run.
-function WhichRule(ExprAMM, ExprAMil, ExprBMM, ExprBMil, RuleName, AreaA, AreaB, StoreFile: String): String;
+function WhichRule(ExprAMM, ExprAMil, ExprBMM, ExprBMil, RuleName, AreaA, AreaB, StoreFile, FieldA, FieldB: String): String;
 var
     Board     : IPCB_Board;
     A, B      : TInterfaceList;
@@ -16436,16 +16679,21 @@ begin
             Exit;
         end;
         try
-            Units := QueryUnit(Board);
-            if Units = 'mil' then QueryError := RunBoardQuery(Board, QueryLayerNames(Board, ExprAMil), A)
-            else QueryError := RunBoardQuery(Board, QueryLayerNames(Board, ExprAMM), A);
+            RestoreStatus := 0;
+            Units := QueryUnit(Board, Mode = 1, QueryError);
+            if QueryError = '' then
+            begin
+                if Units = 'mil' then QueryError := RunBoardQuery(Board, QueryLayerNames(Board, ExprAMil), FieldA, A, Mode = 1)
+                else QueryError := RunBoardQuery(Board, QueryLayerNames(Board, ExprAMM), FieldA, A, Mode = 1);
+            end;
             if (QueryError = '') and not Unary then
             begin
-                if Units = 'mil' then QueryError := RunBoardQuery(Board, QueryLayerNames(Board, ExprBMil), B)
-                else QueryError := RunBoardQuery(Board, QueryLayerNames(Board, ExprBMM), B);
+                if Units = 'mil' then QueryError := RunBoardQuery(Board, QueryLayerNames(Board, ExprBMil), FieldB, B, Mode = 1)
+                else QueryError := RunBoardQuery(Board, QueryLayerNames(Board, ExprBMM), FieldB, B, Mode = 1);
             end;
         finally
-            RestoreStatus := QueryApplySavedState(Board, QuerySelectionFile(Board, StoreFile), Saved, Members, Mode);
+            if Mode <> 1 then
+                RestoreStatus := QueryApplySavedState(Board, QuerySelectionFile(Board, StoreFile), Saved, Members, Mode);
         end;
         if RestoreStatus < -1 then QueryError := QueryStateError(Board, RestoreStatus);
         if QueryError <> '' then

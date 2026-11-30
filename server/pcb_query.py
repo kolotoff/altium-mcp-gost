@@ -72,6 +72,22 @@ _SIZE_PROPERTY = re.compile(
     r"thickness|distance|offset|margin|standoff|pullback))$", re.I)
 
 
+_FIELD = r"[a-zA-Z_][a-zA-Z_0-9]*"
+_LITERAL = r"(?:'(?:[^']|'')*'|[+-]?(?:[0-9]+(?:\.[0-9]*)?|\.[0-9]+)(?:[eE][+-]?[0-9]+)?)"
+_COMPARISON = r"\s*(?:<=|>=|<>|=|<|>)\s*"
+_FIELD_COMPARISON = re.compile(
+    rf"(?P<opening>[(\s]*)(?:(?P<left>{_FIELD}){_COMPARISON}{_LITERAL}|"
+    rf"{_LITERAL}{_COMPARISON}(?P<right>{_FIELD}))(?P<closing>[)\s]*)")
+
+
+def comparison_field(normalized_expression: str) -> str:
+    """Field whose availability alone determines where a single comparison applies."""
+    m = _FIELD_COMPARISON.fullmatch(normalized_expression)
+    if m and m["opening"].count("(") == m["closing"].count(")"):
+        return m["left"] or m["right"]
+    return ""
+
+
 def bare_numbers(expression: str) -> List[str]:
     """Numbers without a unit compared with a length property (Width > 6),
     so the reply can warn that the engine reads them in its own unit."""

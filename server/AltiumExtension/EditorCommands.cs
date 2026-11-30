@@ -18,7 +18,7 @@ internal sealed partial class EditorCommands(IClient client, Dictionary<string, 
          "pcb_routing_native_drc", "get_project_info", "get_project_components", "get_erc_violations",
          "get_eco_source", "get_eco_target", "project_variant_maintenance", "focus_document", "take_view_screenshot", "reload_document",
          "save_current_document", "release_outjob", "reopen_outjob", "add_to_project", "get_output_job_containers",
-         "run_drc", "run_output_jobs", "get_pcblib_footprints", "get_pcblib_footprint_primitives",
+         "run_drc", "run_output_jobs", "get_pcblib_footprints", "get_pcblib_footprint_primitives", "inspect_library_components",
          "create_pcb_footprint", "set_pcb_library_pad_shapes", "move_pcb_library_mechanical_layers", "get_footprint_primitives",
          "get_all_nets", "get_selected_components_coordinates", "get_all_component_data", "get_pcb_rules", "get_pcb_layers",
          "get_pcb_layer_stackup", "create_net_class", "create_pcb_rule", "query_objects", "which_rule", "query_restore",
@@ -57,6 +57,9 @@ internal sealed partial class EditorCommands(IClient client, Dictionary<string, 
     {
         boardPath = null;
         projectPath = null;
+        // The target is the active library, including a library opened as a free document.
+        if (command == "inspect_library_components")
+            return InspectLibraryComponents(parameters);
         var workspace = client.GetDXPWorkspace();
         var project = workspace?.DM_FocusedProject();
         bool symbolCreation = command is "create_schematic_symbol" or "create_symbols_batch";

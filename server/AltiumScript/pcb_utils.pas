@@ -25,6 +25,104 @@ begin
         Result := PCBServer.GetCurrentPCBLibrary;
 end;
 
+// A library's catalog names identify its footprints. Comparing the native
+// object-address variants can fault the DelphiScript host on SDK-created entries.
+function PcbLibraryFootprintShown(PcbLib: IPCB_Library; Footprint: IPCB_LibComponent): Boolean;
+var
+    Current : IPCB_LibComponent;
+begin
+    Result := False;
+    Current := PcbLib.CurrentComponent;
+    if Current <> nil then Result := Current.Name = Footprint.Name;
+end;
+
+// String2Layer can return eNoLayer for the batch spelling "Mechanical 1".
+function PcbLibraryBatchLayer(Name: String): Integer;
+var
+    Number : Integer;
+begin
+    Result := String2Layer(Trim(Name));
+    if Result <> eNoLayer then Exit;
+    Name := StringReplace(UpperCase(Trim(Name)), ' ', '', REPLACEALL);
+    if Pos('MECHANICAL', Name) <> 1 then Exit;
+    Name := Copy(Name, 11, Length(Name));
+    if Pos('LAYER', Name) = 1 then Name := Copy(Name, 6, Length(Name));
+    Number := StrToIntDef(Name, 0);
+    if (Number >= 1) and (Number <= 1024) then Result := ILayer.MechanicalLayer(Number);
+end;
+
+// A footprint text's justification (which point of the text sits at its
+// x|y, as the Properties panel shows it) as the name the symbol records use
+// (bottom_left ... center ... top_right); '' for a text that has none (its
+// x|y is then the bottom-left corner, Altium's default)
+function PcbTextJustificationName(Text: IPCB_Text): String;
+var
+    V : Integer;
+begin
+    Result := '';
+    if not Text.AdvanceSnapping then Exit;
+    V := Text.TTFInvertedTextJustify;
+    // TAutoPositionJustify runs down each column (top-left 1, center-left
+    // 2, bottom-left 3, top-center 4 ... bottom-right 9); the names run
+    // along each row from the bottom
+    if (V >= 1) and (V <= 9) then
+        Result := JustificationName((2 - ((V - 1) mod 3)) * 3 + ((V - 1) div 3));
+end;
+
+// Give a footprint text a justification by name; False for an unknown name
+function SetPcbTextJustification(Text: IPCB_Text; Name: String): Boolean;
+var
+    J : Integer;
+begin
+    J := JustificationValue(Name);
+    Result := (J >= 0);
+    if not Result then Exit;
+    Text.AdvanceSnapping := True;
+    Text.TTFInvertedTextJustify := (J mod 3) * 3 + (3 - (J div 3));
+end;
+
+// Put the justified point of every justified text of a footprint just
+// created at the text's location (until now its bottom-left corner). Altium
+// works out a text's extent, and with it the justified point (its snap
+// point), only for the footprint shown in the editor, so the footprint is
+// shown first.
+function AnchorJustifiedTexts(PcbLib: IPCB_Library; LibComp: IPCB_LibComponent): Boolean;
+var
+    Iter : IPCB_GroupIterator;
+    Text : IPCB_Text;
+    X, Y : Integer;
+begin
+    Result := False;
+    if (PcbLib = nil) or (LibComp = nil) then Exit;
+    PcbLib.CurrentComponent := LibComp;
+    if not PcbLibraryFootprintShown(PcbLib, LibComp) then Exit;
+    Iter := LibComp.GroupIterator_Create;
+    try
+        Iter.AddFilter_ObjectSet(MkSet(eTextObject));
+        Text := Iter.FirstPCBObject;
+        while (Text <> nil) do
+        begin
+            if Text.AdvanceSnapping then
+            begin
+                X := Text.XLocation;
+                Y := Text.YLocation;
+                Text.BeginModify;
+                try
+                    Text.SnapPointX := X;
+                    Text.SnapPointY := Y;
+                finally
+                    Text.EndModify;
+                end;
+                Text.GraphicallyInvalidate;
+            end;
+            Text := Iter.NextPCBObject;
+        end;
+    finally
+        LibComp.GroupIterator_Destroy(Iter);
+    end;
+    Result := True;
+end;
+
 // Create many footprints in a single script run from a spec file (plain
 // text, pipe-delimited; coords in mils, layers as names, shapes/hole types
 // as raw enum ints - symmetric with get_footprint_primitives):
@@ -39,7 +137,7 @@ end;
 //   TRACK|x1|y1|x2|y2|width|layer
 //   ARC|cx|cy|radius|start_angle|end_angle|width|layer
 //   FILL|x1|y1|x2|y2|rotation|layer
-//   TEXT|x|y|size|width|rotation|layer|mirror|ttf|text
+//   TEXT|x|y|size|width|rotation|layer|mirror|ttf|text[|justification]
 function CreateFootprintsBatch(SpecFilePath: String): String;
 var
     PcbLib      : IPCB_Library;
@@ -61,14 +159,16 @@ var
     Line, Kind  : String;
     LibPath     : String;
     FieldValue  : String;
-    CurMode     : String;
+    CurMode, CurName, AnchorError : String;
     ModelPath   : String;
     CreatedCount: Integer;
     EditedCount : Integer;
     ModelCount  : Integer;
     PrimErrors  : Integer;
     OX, OY      : Integer;
+    ModelX, ModelY, ModelLayer : Integer;
     i, V        : Integer;
+    NeedSnap, FinishFootprint, Aborted, Processing : Boolean;
     Matched     : Boolean;
     Shown       : Boolean;
     Problems    : TStringList;
@@ -88,6 +188,9 @@ begin
     LibComp := nil;
     PcbLib := nil;
     CurMode := '';
+    NeedSnap := False;
+    Processing := False;
+    Aborted := False;
     Shown := False;
     OX := 0;
     OY := 0;
@@ -99,22 +202,56 @@ begin
     try
         Lines.LoadFromFile(SpecFilePath);
 
-        // One undo step for the whole batch; this is also what marks the
-        // library as modified (the user saves it)
+        // Group native primitive notifications. The library catalog keeps
+        // newly registered footprints after native PCB Undo.
         PCBServer.PreProcess;
+        Processing := True;
 
-        for i := 0 to Lines.Count - 1 do
+        for i := 0 to Lines.Count do
         begin
             ReportProgress;
-            Line := Lines[i];
+            Line := '';
+            if i < Lines.Count then Line := Lines[i];
             Kind := UpperCase(Trim(GetFieldFromPipeString(Line, 0)));
+            if Kind = 'FPLIB' then LibPath := Trim(GetFieldFromPipeString(Line, 1));
+            if NeedSnap then
+            begin
+                FinishFootprint := (i = Lines.Count) or (Kind = 'FOOTPRINT') or (Kind = 'EDITFOOTPRINT');
+                if Kind = 'FPLIB' then
+                    FinishFootprint := NormalizedPath(PcbLib.Board.FileName) <> NormalizedPath(LibPath);
+                if FinishFootprint then
+                begin
+                    // A partially anchored footprint cannot be anchored a second time.
+                    NeedSnap := False;
+                    AnchorError := '';
+                    try
+                        if not AnchorJustifiedTexts(PcbLib, LibComp) then
+                            AnchorError := 'Altium did not activate the footprint.';
+                    except
+                        AnchorError := ExceptionMessage;
+                        if AnchorError = '' then AnchorError := 'Altium could not position a text anchor.';
+                    end;
+                    if AnchorError <> '' then
+                    begin
+                        PrimErrors := PrimErrors + 1;
+                        AnchorError := 'Batch stopped while anchoring ' + CurName + '. ' + AnchorError +
+                            ' Inspect the partially created footprint.';
+                        Problems.Add('"' + JSONEscapeString(AnchorError) + '"');
+                        Aborted := True;
+                    end;
+                    if Aborted then Break;
+                end;
+            end;
+            if i = Lines.Count then Break;
 
             try
                 if (Kind = 'FPLIB') then
                 begin
                     // Stop unless that library is now the focused one -
                     // never work on whatever else is focused
-                    LibPath := Trim(GetFieldFromPipeString(Line, 1));
+                    if (PcbLib <> nil) then
+                        if NormalizedPath(PcbLib.Board.FileName) <> NormalizedPath(LibPath) then
+                            LibComp := nil;
                     if FileExists(LibPath) then
                         ServerDoc := OpenLibraryDocument('PcbLib', LibPath);
                     PcbLib := GetPcbLibSafe(0);
@@ -123,7 +260,6 @@ begin
                         Matched := (NormalizedPath(PcbLib.Board.FileName) = NormalizedPath(LibPath));
                     if not Matched then
                     begin
-                        PCBServer.PostProcess;
                         Result := 'ERROR: Could not open and focus ' + LibPath + ' - nothing was created';
                         Exit;
                     end;
@@ -141,11 +277,11 @@ begin
                     end;
                     if (PcbLib = nil) then
                     begin
-                        PCBServer.PostProcess;
                         Result := 'ERROR: No PCB library document is active';
                         Exit;
                     end;
                     CurMode := Kind;
+                    CurName := Trim(GetFieldFromPipeString(Line, 1));
                     OX := 0;
                     OY := 0;
                     Shown := False;
@@ -165,13 +301,12 @@ begin
                             // the editor, in library coordinates (offset by the
                             // library origin), and writes it back to the
                             // footprint when another one is shown
-                            if (PcbLib.CurrentComponent <> nil) then
-                                if (PcbLib.CurrentComponent.I_ObjectAddress = LibComp.I_ObjectAddress) then
-                                begin
-                                    Shown := True;
-                                    OX := PcbLib.Board.XOrigin;
-                                    OY := PcbLib.Board.YOrigin;
-                                end;
+                            if PcbLibraryFootprintShown(PcbLib, LibComp) then
+                            begin
+                                Shown := True;
+                                OX := PcbLib.Board.XOrigin;
+                                OY := PcbLib.Board.YOrigin;
+                            end;
                         end;
                     end
                     else
@@ -179,16 +314,22 @@ begin
                         LibComp := PCBServer.CreatePCBLibComp;
                         LibComp.Name := Trim(GetFieldFromPipeString(Line, 1));
                         LibComp.Description := GetFieldFromPipeString(Line, 2);
+                        // Dispatch with native object interfaces. Reading address variants
+                        // for robot broadcasts can fault after the host accepts the entry.
                         PcbLib.RegisterComponent(LibComp);
-                        PCBServer.SendMessageToRobots(PcbLib.Board.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, LibComp.I_ObjectAddress);
+                        PcbLib.Board.DispatchMessage(PcbLib.Board, nil, PCBM_BoardRegisteration, LibComp);
                         CreatedCount := CreatedCount + 1;
                     end;
                 end
                 else if (LibComp <> nil) and (Kind = 'MODEL3D') then
                 begin
                     ModelPath := Trim(GetFieldFromPipeString(Line, 1));
+                    ModelLayer := PcbLibraryBatchLayer(GetFieldFromPipeString(Line, 2));
                     if not FileExists(ModelPath) then
                         Problems.Add('"' + JSONEscapeString(LibComp.Name + ': 3D model file not found: ' + ModelPath) + '"')
+                    else if ModelLayer = eNoLayer then
+                        Problems.Add('"' + JSONEscapeString(LibComp.Name + ': unknown 3D model layer ' +
+                            GetFieldFromPipeString(Line, 2)) + '"')
                     else
                     begin
                         Body := PCBServer.PCBObjectFactory(eComponentBodyObject, eNoDimension, eCreate_Default);
@@ -206,20 +347,25 @@ begin
                                            MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 6)))));
                             Body.Model := Model;
                             Body.SetState_FromModel;
-                            Body.Layer := String2Layer(Trim(GetFieldFromPipeString(Line, 2)));
-                            Body.MoveByXY(OX + MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 7)))),
-                                          OY + MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 8)))));
+                            Body.Layer := ModelLayer;
+                            ModelX := OX;
+                            ModelY := OY;
+                            FieldValue := Trim(GetFieldFromPipeString(Line, 7));
+                            if FieldValue <> '' then ModelX := ModelX + MilsToCoord(SafeStrToFloat(FieldValue));
+                            FieldValue := Trim(GetFieldFromPipeString(Line, 8));
+                            if FieldValue <> '' then ModelY := ModelY + MilsToCoord(SafeStrToFloat(FieldValue));
+                            Body.MoveByXY(ModelX, ModelY);
                             // Added to the footprint itself, a body for the
                             // shown footprint is lost when another is shown
                             if Shown then
                             begin
                                 PcbLib.Board.AddPCBObject(Body);
-                                PCBServer.SendMessageToRobots(PcbLib.Board.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Body.I_ObjectAddress);
+                                PcbLib.Board.DispatchMessage(PcbLib.Board, nil, PCBM_BoardRegisteration, Body);
                             end
                             else
                             begin
                                 LibComp.AddPCBObject(Body);
-                                PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Body.I_ObjectAddress);
+                                PcbLib.Board.DispatchMessage(LibComp, nil, PCBM_BoardRegisteration, Body);
                             end;
                             ModelCount := ModelCount + 1;
                         end;
@@ -242,7 +388,7 @@ begin
                         Pad.Mode := ePadMode_Simple;
                     Pad.x := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 2))));
                     Pad.y := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 3))));
-                    Pad.Layer := String2Layer(Trim(GetFieldFromPipeString(Line, 5)));
+                    Pad.Layer := PcbLibraryBatchLayer(Trim(GetFieldFromPipeString(Line, 5)));
                     Pad.Plated := (Trim(GetFieldFromPipeString(Line, 6)) = '1');
                     Pad.HoleSize := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 7))));
                     Pad.HoleType := StrToInt(Trim(GetFieldFromPipeString(Line, 8)));
@@ -274,7 +420,7 @@ begin
                     // Every pad the tool creates is locked
                     Pad.Moveable := False;
                     LibComp.AddPCBObject(Pad);
-                    PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Pad.I_ObjectAddress);
+                    PcbLib.Board.DispatchMessage(LibComp, nil, PCBM_BoardRegisteration, Pad);
                 end
                 else if (LibComp <> nil) and (Kind = 'TRACK') then
                 begin
@@ -284,9 +430,9 @@ begin
                     Track.x2 := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 3))));
                     Track.y2 := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 4))));
                     Track.Width := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 5))));
-                    Track.Layer := String2Layer(Trim(GetFieldFromPipeString(Line, 6)));
+                    Track.Layer := PcbLibraryBatchLayer(Trim(GetFieldFromPipeString(Line, 6)));
                     LibComp.AddPCBObject(Track);
-                    PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Track.I_ObjectAddress);
+                    PcbLib.Board.DispatchMessage(LibComp, nil, PCBM_BoardRegisteration, Track);
                 end
                 else if (LibComp <> nil) and (Kind = 'ARC') then
                 begin
@@ -297,9 +443,9 @@ begin
                     Arc.StartAngle := SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 4)));
                     Arc.EndAngle := SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 5)));
                     Arc.LineWidth := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 6))));
-                    Arc.Layer := String2Layer(Trim(GetFieldFromPipeString(Line, 7)));
+                    Arc.Layer := PcbLibraryBatchLayer(Trim(GetFieldFromPipeString(Line, 7)));
                     LibComp.AddPCBObject(Arc);
-                    PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Arc.I_ObjectAddress);
+                    PcbLib.Board.DispatchMessage(LibComp, nil, PCBM_BoardRegisteration, Arc);
                 end
                 else if (LibComp <> nil) and (Kind = 'FILL') then
                 begin
@@ -309,9 +455,9 @@ begin
                     Fill.x2Location := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 3))));
                     Fill.y2Location := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 4))));
                     Fill.Rotation := SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 5)));
-                    Fill.Layer := String2Layer(Trim(GetFieldFromPipeString(Line, 6)));
+                    Fill.Layer := PcbLibraryBatchLayer(Trim(GetFieldFromPipeString(Line, 6)));
                     LibComp.AddPCBObject(Fill);
-                    PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Fill.I_ObjectAddress);
+                    PcbLib.Board.DispatchMessage(LibComp, nil, PCBM_BoardRegisteration, Fill);
                 end
                 else if (LibComp <> nil) and (Kind = 'VIA') then
                 begin
@@ -320,10 +466,10 @@ begin
                     Via.y := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 2))));
                     Via.Size := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 3))));
                     Via.HoleSize := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 4))));
-                    Via.LowLayer := String2Layer(Trim(GetFieldFromPipeString(Line, 5)));
-                    Via.HighLayer := String2Layer(Trim(GetFieldFromPipeString(Line, 6)));
+                    Via.LowLayer := PcbLibraryBatchLayer(Trim(GetFieldFromPipeString(Line, 5)));
+                    Via.HighLayer := PcbLibraryBatchLayer(Trim(GetFieldFromPipeString(Line, 6)));
                     LibComp.AddPCBObject(Via);
-                    PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Via.I_ObjectAddress);
+                    PcbLib.Board.DispatchMessage(LibComp, nil, PCBM_BoardRegisteration, Via);
                 end
                 else if (LibComp <> nil) and (Kind = 'REGION') then
                 begin
@@ -337,10 +483,10 @@ begin
                         V := V + 2;
                     end;
                     Region.SetOutlineContour(Contour);
-                    Region.Layer := String2Layer(Trim(GetFieldFromPipeString(Line, 1)));
+                    Region.Layer := PcbLibraryBatchLayer(Trim(GetFieldFromPipeString(Line, 1)));
                     Region.Kind := StrToInt(Trim(GetFieldFromPipeString(Line, 2)));
                     LibComp.AddPCBObject(Region);
-                    PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Region.I_ObjectAddress);
+                    PcbLib.Board.DispatchMessage(LibComp, nil, PCBM_BoardRegisteration, Region);
                 end
                 else if (LibComp <> nil) and (Kind = 'TEXT') then
                 begin
@@ -349,25 +495,42 @@ begin
                     Text.YLocation := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 2))));
                     Text.Size := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 3))));
                     Text.Width := MilsToCoord(SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 4))));
-                    Text.Layer := String2Layer(Trim(GetFieldFromPipeString(Line, 6)));
+                    Text.Layer := PcbLibraryBatchLayer(Trim(GetFieldFromPipeString(Line, 6)));
                     Text.MirrorFlag := (Trim(GetFieldFromPipeString(Line, 7)) = '1');
                     Text.UseTTFonts := (Trim(GetFieldFromPipeString(Line, 8)) = '1');
                     // <NL> placeholder carries embedded newlines through the
                     // line-based spec file
                     Text.Text := StringReplace(GetFieldFromPipeString(Line, 9), '<NL>', #13#10, REPLACEALL);
                     Text.Rotation := SafeStrToFloat(Trim(GetFieldFromPipeString(Line, 5)));
+                    // Optional justification: the point of the text at x|y
+                    FieldValue := Trim(GetFieldFromPipeString(Line, 10));
+                    Matched := False;
+                    if (FieldValue <> '') then
+                    begin
+                        Matched := SetPcbTextJustification(Text, FieldValue);
+                        if not Matched then
+                            Problems.Add('"' + JSONEscapeString(LibComp.Name + ': unknown justification ' + FieldValue +
+                                ' for TEXT, left without one') + '"');
+                    end;
                     LibComp.AddPCBObject(Text);
-                    PCBServer.SendMessageToRobots(LibComp.I_ObjectAddress, c_Broadcast, PCBM_BoardRegisteration, Text.I_ObjectAddress);
+                    PcbLib.Board.DispatchMessage(LibComp, nil, PCBM_BoardRegisteration, Text);
+                    // Its justified point is put at x|y when the footprint
+                    // is complete
+                    if Matched then
+                        NeedSnap := True;
                 end;
             except
                 PrimErrors := PrimErrors + 1;
+                Problems.Add('"' + JSONEscapeString('line ' + IntToStr(i + 1) + ': ' + Kind +
+                    ' in ' + CurName + ': ' + ExceptionMessage) + '"');
                 if (Kind = 'FOOTPRINT') then
                     FailedArray.Add('"' + JSONEscapeString(Trim(GetFieldFromPipeString(Line, 1))) + '"');
             end;
         end;
 
+        Processing := False;
         PCBServer.PostProcess;
-        if (LibComp <> nil) and (PcbLib <> nil) then
+        if not Aborted and (LibComp <> nil) and (PcbLib <> nil) then
         begin
             PcbLib.CurrentComponent := LibComp;
             PcbLib.Board.ViewManager_FullUpdate;
@@ -379,6 +542,12 @@ begin
         AddJSONInteger(ResultProps, 'edited', EditedCount);
         AddJSONInteger(ResultProps, 'models_added', ModelCount);
         AddJSONInteger(ResultProps, 'primitive_errors', PrimErrors);
+        if Aborted then
+        begin
+            AddJSONBoolean(ResultProps, 'aborted', True);
+            AddJSONBoolean(ResultProps, 'success', False);
+            AddJSONProperty(ResultProps, 'error', AnchorError);
+        end;
         if (FailedArray.Count > 0) then
             ResultProps.Add(BuildJSONArray(FailedArray, 'failed'))
         else
@@ -390,10 +559,14 @@ begin
 
         Result := BuildJSONObject(ResultProps);
     finally
-        Lines.Free;
-        FailedArray.Free;
-        ResultProps.Free;
-        Problems.Free;
+        try
+            if Processing then PCBServer.PostProcess;
+        finally
+            Lines.Free;
+            FailedArray.Free;
+            ResultProps.Free;
+            Problems.Free;
+        end;
     end;
 end;
 
@@ -421,6 +594,7 @@ var
     TypeName    : String;
     i, C, V     : Integer;
     Found       : Boolean;
+    Justification : String;
     BodiesArray : TStringList;
     BodyProps   : TStringList;
     Model       : IPCB_Model;
@@ -520,12 +694,11 @@ begin
                     // footprint relative to its own origin
                     OX := 0;
                     OY := 0;
-                    if (PcbLib.CurrentComponent <> nil) then
-                        if (PcbLib.CurrentComponent.I_ObjectAddress = LibComp.I_ObjectAddress) then
-                        begin
-                            OX := PcbLib.Board.XOrigin;
-                            OY := PcbLib.Board.YOrigin;
-                        end;
+                    if PcbLibraryFootprintShown(PcbLib, LibComp) then
+                    begin
+                        OX := PcbLib.Board.XOrigin;
+                        OY := PcbLib.Board.YOrigin;
+                    end;
 
                     GrpIter := LibComp.GroupIterator_Create;
                     Prim := GrpIter.FirstPCBObject;
@@ -606,8 +779,17 @@ begin
                                 begin
                                     AddJSONProperty(PrimProps, 'type', 'text');
                                     AddJSONProperty(PrimProps, 'text', Prim.Text);
+                                    // A justified text is held by its snap
+                                    // point, as the Properties panel shows it
                                     AddJSONNumber(PrimProps, 'x', CoordToMils(Prim.XLocation - OX));
                                     AddJSONNumber(PrimProps, 'y', CoordToMils(Prim.YLocation - OY));
+                                    Justification := PcbTextJustificationName(Prim);
+                                    if (Justification <> '') then
+                                    begin
+                                        AddJSONNumber(PrimProps, 'anchor_x', CoordToMils(Prim.SnapPointX - OX));
+                                        AddJSONNumber(PrimProps, 'anchor_y', CoordToMils(Prim.SnapPointY - OY));
+                                        AddJSONProperty(PrimProps, 'justification', Justification);
+                                    end;
                                     AddJSONNumber(PrimProps, 'size', CoordToMils(Prim.Size));
                                     AddJSONNumber(PrimProps, 'width', CoordToMils(Prim.Width));
                                     AddJSONNumber(PrimProps, 'rotation', Prim.Rotation);
@@ -937,17 +1119,60 @@ begin
     end;
 end;
 
+// Name of an Altium dielectric type. Rigid-flex stacks can hold real
+// dielectrics with type 0 (eNoDielectric), so callers decide whether a
+// dielectric exists from its position and height, not from this type.
+function StackupDielectricTypeName(DielectricType): String;
+begin
+    if DielectricType = eCore then
+        Result := 'Core'
+    else if DielectricType = ePrePreg then
+        Result := 'PrePreg'
+    else if DielectricType = eSurfaceMaterial then
+        Result := 'Surface Material'
+    else
+        Result := 'Unspecified';
+end;
+
+// JSON for a surface dielectric (solder mask), or null when it has no height
+function StackupSurfaceJSON(DielObj): String;
+var
+    Props : TStringList;
+begin
+    Result := 'null';
+    if DielObj = nil then Exit;
+    if DielObj.DielectricHeight <= 0 then Exit;
+
+    Props := TStringList.Create;
+    try
+        AddJSONProperty(Props, 'type', StackupDielectricTypeName(DielObj.DielectricType));
+        AddJSONProperty(Props, 'material', DielObj.DielectricMaterial);
+        AddJSONNumber(Props, 'height_mils', DielObj.DielectricHeight / 10000);
+        AddJSONNumber(Props, 'height_um', DielObj.DielectricHeight * 0.00254);
+        AddJSONNumber(Props, 'dielectric_constant', DielObj.DielectricConstant);
+        Result := Trim(BuildJSONObject(Props, 1));
+    finally
+        Props.Free;
+    end;
+end;
+
 // Function to get detailed layer stackup information
 function GetPCBLayerStackup(ROOT_DIR): String;
 var
     Board           : IPCB_Board;
-    LayerIterator   : IPCB_LayerObjectIterator;
+    TheLayerStack   : IPCB_LayerStack_V7;
     LayerObject     : IPCB_LayerObject;
+    NextLayerObject : IPCB_LayerObject;
+    DielObj         : IPCB_DielectricObject;
     StackupArray    : TStringList;
     LayerProps      : TStringList;
     OutputLines     : TStringList;
+    TopSurface      : String;
+    BottomSurface   : String;
     TotalThickness  : Double;
+    SurfaceThickness: Double;
     LayerCount      : Integer;
+    SubstackCount   : Integer;
 begin
     Result := '';
 
@@ -959,20 +1184,26 @@ begin
         Exit;
     end;
 
+    TheLayerStack := Board.LayerStack_V7;
+    if (TheLayerStack = nil) then
+    begin
+        Result := '{"error": "Failed to retrieve layer stack"}';
+        Exit;
+    end;
+
     // Create arrays for stackup data
     StackupArray := TStringList.Create;
     TotalThickness := 0;
+    SurfaceThickness := 0;
     LayerCount := 0;
-    
+
     try
-        // Get the electrical layer iterator
-        LayerIterator := Board.ElectricalLayerIterator;
-        
-        // Process each electrical layer
-        while LayerIterator.Next do
+        // Walk the copper layers from top to bottom
+        LayerObject := TheLayerStack.FirstLayer;
+        while (LayerObject <> nil) do
         begin
-            LayerObject := LayerIterator.LayerObject;
-            
+            NextLayerObject := TheLayerStack.NextLayer(LayerObject);
+
             // Create layer properties
             LayerProps := TStringList.Create;
             try
@@ -982,28 +1213,23 @@ begin
                 AddJSONProperty(LayerProps, 'material_type', 'Copper');
                 AddJSONNumber(LayerProps, 'copper_thickness_mils', LayerObject.CopperThickness / 10000);
                 AddJSONNumber(LayerProps, 'copper_thickness_um', LayerObject.CopperThickness * 0.00254);
-                
+
                 // Add copper thickness to total
                 TotalThickness := TotalThickness + (LayerObject.CopperThickness / 10000);
-                
-                // Dielectric information (if present)
-                if LayerObject.Dielectric.DielectricType <> eNoDielectric then
+
+                // The dielectric below this layer. The last copper layer has
+                // none in the stack, though its object can keep a stale height.
+                DielObj := LayerObject.Dielectric;
+                if (NextLayerObject <> nil) and (DielObj <> nil) and (DielObj.DielectricHeight > 0) then
                 begin
-                    case LayerObject.Dielectric.DielectricType of
-                        eCore: AddJSONProperty(LayerProps, 'dielectric_type', 'Core');
-                        ePrePreg: AddJSONProperty(LayerProps, 'dielectric_type', 'PrePreg');
-                        eSurfaceMaterial: AddJSONProperty(LayerProps, 'dielectric_type', 'Surface Material');
-                    else
-                        AddJSONProperty(LayerProps, 'dielectric_type', 'Unknown');
-                    end;
-                    
-                    AddJSONProperty(LayerProps, 'dielectric_material', LayerObject.Dielectric.DielectricMaterial);
-                    AddJSONNumber(LayerProps, 'dielectric_height_mils', LayerObject.Dielectric.DielectricHeight / 10000);
-                    AddJSONNumber(LayerProps, 'dielectric_height_um', LayerObject.Dielectric.DielectricHeight * 0.00254);
-                    AddJSONNumber(LayerProps, 'dielectric_constant', LayerObject.Dielectric.DielectricConstant);
-                    
+                    AddJSONProperty(LayerProps, 'dielectric_type', StackupDielectricTypeName(DielObj.DielectricType));
+                    AddJSONProperty(LayerProps, 'dielectric_material', DielObj.DielectricMaterial);
+                    AddJSONNumber(LayerProps, 'dielectric_height_mils', DielObj.DielectricHeight / 10000);
+                    AddJSONNumber(LayerProps, 'dielectric_height_um', DielObj.DielectricHeight * 0.00254);
+                    AddJSONNumber(LayerProps, 'dielectric_constant', DielObj.DielectricConstant);
+
                     // Add dielectric thickness to total
-                    TotalThickness := TotalThickness + (LayerObject.Dielectric.DielectricHeight / 10000);
+                    TotalThickness := TotalThickness + (DielObj.DielectricHeight / 10000);
                 end
                 else
                 begin
@@ -1013,29 +1239,55 @@ begin
                     AddJSONNumber(LayerProps, 'dielectric_height_um', 0);
                     AddJSONNumber(LayerProps, 'dielectric_constant', 0);
                 end;
-                
+
                 // Add layer order
                 AddJSONInteger(LayerProps, 'layer_order', LayerCount + 1);
-                
+
                 // Add to stackup array
                 StackupArray.Add(BuildJSONObject(LayerProps, 1));
                 LayerCount := LayerCount + 1;
             finally
                 LayerProps.Free;
             end;
+
+            LayerObject := NextLayerObject;
         end;
-        
+
+        // Solder mask on the outer faces
+        TopSurface := StackupSurfaceJSON(TheLayerStack.DielectricTop);
+        BottomSurface := StackupSurfaceJSON(TheLayerStack.DielectricBottom);
+        if TopSurface <> 'null' then
+            SurfaceThickness := SurfaceThickness + (TheLayerStack.DielectricTop.DielectricHeight / 10000);
+        if BottomSurface <> 'null' then
+            SurfaceThickness := SurfaceThickness + (TheLayerStack.DielectricBottom.DielectricHeight / 10000);
+
+        // More than one substack means rigid-flex: these figures are the
+        // board's master stack, and a given region may use only part of it
+        SubstackCount := 1;
+        try
+            SubstackCount := Board.MasterLayerStack.SubstackCount;
+        except
+            SubstackCount := 1;
+        end;
+
         // Create final stackup object with summary
         LayerProps := TStringList.Create;
         try
             AddJSONInteger(LayerProps, 'total_layers', LayerCount);
             AddJSONNumber(LayerProps, 'total_thickness_mils', TotalThickness);
+            AddJSONNumber(LayerProps, 'thickness_with_soldermask_mils', TotalThickness + SurfaceThickness);
             AddJSONNumber(LayerProps, 'total_thickness_mm', TotalThickness * 0.0254);
+            AddJSONNumber(LayerProps, 'thickness_with_soldermask_mm', (TotalThickness + SurfaceThickness) * 0.0254);
+            AddJSONNumber(LayerProps, 'thickness_without_soldermask_mils', TotalThickness);
+            AddJSONNumber(LayerProps, 'thickness_without_soldermask_mm', TotalThickness * 0.0254);
+            AddJSONInteger(LayerProps, 'substack_count', SubstackCount);
             AddJSONProperty(LayerProps, 'board_name', ExtractFileName(Board.FileName));
-            
+            LayerProps.Add('"top_surface_dielectric": ' + TopSurface);
+            LayerProps.Add('"bottom_surface_dielectric": ' + BottomSurface);
+
             // Add the layers array
             LayerProps.Add(BuildJSONArray(StackupArray, 'layers'));
-            
+
             // Build the final JSON
             OutputLines := TStringList.Create;
             try
@@ -8911,6 +9163,9 @@ begin
                         AddJSONNumber(Props, 'top_x_size_mm', CoordToMMs(Pad.TopXSize));
                         AddJSONNumber(Props, 'top_y_size_mm', CoordToMMs(Pad.TopYSize));
                         AddJSONInteger(Props, 'top_shape', Pad.TopShape);
+                        AddJSONNumber(Props, 'rotation_deg', Pad.Rotation);
+                        AddJSONNumber(Props, 'hole_size_mm', CoordToMMs(Pad.HoleSize));
+                        AddJSONBoolean(Props, 'plated', Pad.Plated);
                         PadsArray.Add(BuildJSONObject(Props, 1));
                     finally
                         Props.Free;

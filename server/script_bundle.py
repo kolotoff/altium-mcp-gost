@@ -119,7 +119,7 @@ def _specialize_dispatch(routines, commands):
         "                    ExecutePCBRouting(CommandResult)\n"
         "                else\n"
         "                begin\n"
-        "                    if CommandType <> 'save_current_document' then\n"
+        "                    if (CommandType <> 'save_current_document') and (CommandType <> 'inspect_library_components') then\n"
         "                        EnsureDesignProjectFocused();\n"
         "                    CommandResult := ExecuteCommand(CommandType);\n"
         "                end;"
@@ -144,9 +144,11 @@ def _specialize_dispatch(routines, commands):
         raise ValueError("Expected one branch for each selected bridge command")
     if "pcb_routing" not in commands:
         focus = "                EnsureDesignProjectFocused();\n"
-        if "save_current_document" in commands:
+        skip_focus = sorted(commands & {"save_current_document", "inspect_library_components"})
+        if skip_focus:
+            condition = " and ".join(f"(CommandType <> '{name}')" for name in skip_focus)
             focus = (
-                "                if CommandType <> 'save_current_document' then\n"
+                f"                if {condition} then\n"
                 "                    EnsureDesignProjectFocused();\n"
             )
         run = _replace_once(run, dispatch, focus + "                CommandResult := ExecuteCommand(CommandType);")

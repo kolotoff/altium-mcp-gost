@@ -2112,7 +2112,8 @@ async def set_pcb_layer_visibility(ctx: Context, layer_names: list = None, visib
     Names are matched the way Altium shows them, in any case and with or
     without spaces and hyphens: "Multi-Layer" (the layer tab), "Top Solder"
     (the Layer Stack Manager) and "Top Solder Mask" are all found, and "Mid
-    Layer 1" finds a copper layer renamed e.g. "Inner 1". With a name no
+    Layer 1" finds a copper layer renamed e.g. "Inner 1". "Top Silk" and
+    "Bottom Silkscreen" resolve to their respective overlays. With a name no
     layer has, nothing is changed and the reply lists the board's layers.
 
     Every reply has previous_state, the visibility before the call; pass it
@@ -3115,8 +3116,11 @@ async def get_footprint_primitives(ctx: Context, library_path: str = "", footpri
     - footprint_name given (exact, case-insensitive): full geometry dump -
       pads (position, rotation, layer, sizes/shape per stack, hole size/
       type/width/rotation, plating, paste_mode/paste_expansion,
-      mask_mode/mask_expansion, locked), tracks, arcs, fills, texts,
-      regions (outline vertices). Coordinates in mils relative to the
+      mask_mode/mask_expansion, locked), tracks, arcs, fills, texts and
+      regions (outline vertices). Text x/y give the native text origin.
+      A justified text also has justification, anchor_x and anchor_y.
+      Use its anchor coordinates with a justified TEXT batch record.
+      Coordinates in mils relative to the
       footprint origin (also for the footprint shown in the editor, which
       Altium holds offset by the library origin); shapes and hole types as
       raw Altium enum ints; layers as names. 3D component bodies are listed
@@ -3197,7 +3201,11 @@ async def create_footprints_batch(ctx: Context, spec_file: str) -> str:
             TRACK|x1|y1|x2|y2|width|layer
             ARC|cx|cy|radius|start_angle|end_angle|width|layer
             FILL|x1|y1|x2|y2|rotation|layer
-            TEXT|x|y|size|width|rotation|layer|mirror|ttf|text
+            TEXT|x|y|size|width|rotation|layer|mirror|ttf|text[|justification]
+                With justification, x/y place the named anchor. Choose
+                bottom_left, bottom_center, bottom_right, center_left,
+                center, center_right, top_left, top_center or top_right.
+                Without justification, x/y place the native text origin.
             REGION|layer|kind|x1|y1|x2|y2|...
             MODEL3D|<STEP file>|<layer>|<rot_x>|<rot_y>|<rot_z>|<z_offset>[|<x>|<y>[|<embed 1/0>]]
                 add a 3D body from a STEP file: rotations in degrees,
@@ -3212,7 +3220,9 @@ async def create_footprints_batch(ctx: Context, spec_file: str) -> str:
     Returns:
         str: JSON with created and edited counts, models_added,
              primitive_errors, failed names and problems (e.g. a missing
-             model file, mask mode 0, a record EDITFOOTPRINT ignores)
+             model file, mask mode 0, an unknown text justification or a
+             record EDITFOOTPRINT ignores). A stopped fallback anchor pass
+             returns success=false, aborted=true and the partial counts.
     """
     logger.info(f"Creating footprints batch from {spec_file}")
 
@@ -3221,11 +3231,13 @@ async def create_footprints_batch(ctx: Context, spec_file: str) -> str:
         {"spec_file": spec_file}
     )
 
+    result = response.get("result", {})
+    if isinstance(result, dict) and result.get("aborted") and "created" in result:
+        return json.dumps(result, indent=2)
     if not response.get("success", False):
         error_msg = response.get("error", "Unknown error")
         return json.dumps({"success": False, "error": f"Failed batch footprint creation: {error_msg}"})
 
-    result = response.get("result", {})
     return json.dumps(result, indent=2) if not isinstance(result, str) else result
 
 @_tool()
@@ -3770,6 +3782,12 @@ async def create_symbols_batch(ctx: Context, spec_file: str) -> str:
             COMMENT|<text>[|<visible 1/0>]   set the Comment (empty text
                                 is allowed); hidden unless visible is 1
             DESCRIPTION|<text>  set the Description
+            DESIGNATOR|<text>[|x|y[|justification[|font[|autoposition]]]]
+                                set the symbol's reference designator. Empty
+                                fields keep their values. Supply both coordinates
+                                in mils. A position turns off autoposition unless
+                                explicitly set to 1. Use the justification and
+                                font formats listed for SYMPARAM.
             SYMPARAM|<name>|<value>|<visible 1/0>[|x|y[|justification[|font]]]
                                 add a symbol parameter, or replace one with
                                 that name. By default, visible ones without
@@ -3875,7 +3893,8 @@ async def get_symbol_primitives(ctx: Context, library_path: str = "", symbol_nam
         str: JSON object - inventory mode: {library_name, symbol_count,
              symbols: [{name, description, part_count, <type counts>}]};
              dump mode: {library_name, symbol_name, description, part_count,
-             comment: {text, visible}, parameters: [{name, value, visible,
+             comment: {text, visible}, designator: {text, visible, x, y,
+             justification, autoposition, font}, parameters: [{name, value, visible,
              x, y, justification, autoposition, font: {name, size}}],
              primitives: [...]} - x and y are where Altium holds the
              parameter now. Pins also carry
@@ -4970,9 +4989,9 @@ async def query_objects(ctx: Context, expression: str, area: list = None, unit: 
     The engine works through the selection, so the user's selection is
     selected again afterwards, also after a query Altium could not
     evaluate; objects of kinds the PCB Selection Filter (Properties panel)
-    leaves out cannot be selected by a script and stay unselected. A filter
-    applied in the PCB Filter panel is cleared: a script cannot read it back
-    to restore it.
+    leaves out cannot be selected by a script and stay unselected. The
+    managed expression manager requests selection only. The older PCB
+    process and script fallback clear the PCB Filter panel's applied filter.
 
     Args:
         expression (str): The query.
@@ -8752,8 +8771,11 @@ async def run_drc(ctx: Context, board_path: str = "", max_violations: int = 200,
 @_tool(read_only=True)
 async def get_pcb_layer_stackup(ctx: Context) -> str:
     """
-    Get the detailed layer stackup information from the current Altium PCB including
-    copper thickness, dielectric materials, constants, and heights
+    Read the current PCB master stack, including copper, interlayer dielectrics,
+    and the top and bottom solder mask material and thickness, when present.
+    total_thickness_* and thickness_without_soldermask_* cover copper and
+    interlayer material. thickness_with_soldermask_* includes both outer surfaces.
+    For rigid-flex boards substack_count identifies the number of substacks.
     
     Returns:
         str: JSON object with detailed layer stackup information
@@ -9591,6 +9613,34 @@ async def save_current_document(ctx: Context, user_requested: bool = False) -> s
     return json_dumps(result, indent=2)
 
 @_tool(read_only=True)
+async def inspect_library_components(ctx: Context, library_path: str, names: list[str] | None = None,
+                                     offset: int = 0, limit: int = 100) -> str:
+    """List or look up names in the active PcbLib or SchLib, including unsaved components.
+
+    Supply the full path of the active library. With no names, the result gives
+    up to 200 names in native library order, the total, and the next offset
+    (null on the last page). With names, supply up to 200 exact, case-insensitive
+    queries. The matches follow the request order and give each query, whether
+    it exists, and its native name (null for a miss). Paging applies to listings.
+    """
+    if not Path(library_path).is_absolute() or Path(library_path).suffix.lower() not in {".pcblib", ".schlib"}:
+        return json_dumps({"success": False, "error": "Provide the full path to the active .PcbLib or .SchLib."})
+    if not 0 <= offset <= 2_147_483_647 or not 1 <= limit <= 200:
+        return json_dumps({"success": False, "error": "offset must be a nonnegative 32-bit integer and limit must be 1–200."})
+    if names and (len(names) > 200 or any(not name for name in names)):
+        return json_dumps({"success": False, "error": "Provide at most 200 nonempty component names."})
+    if names and (offset or limit != 100):
+        return json_dumps({"success": False, "error": "Paging applies only when listing names."})
+    response = await altium_bridge.execute_command("inspect_library_components", {
+        "library_path": long_path(library_path), "names": names or [], "offset": offset, "limit": limit,
+    })
+    if not response.get("success"):
+        return json_dumps({"success": False, "error": response.get("error", "Library inspection failed.")})
+    result = response["result"]
+    return result if isinstance(result, str) else json_dumps(result)
+
+
+@_tool(read_only=True)
 async def get_pcblib_footprints(ctx: Context) -> str:
     """
     Return every footprint name in the currently active PCB footprint library.
@@ -9618,7 +9668,8 @@ async def get_pcblib_footprint_primitives(ctx: Context, footprint_name: str) -> 
     """
     Return pads, tracks, arcs, text, and 3D body primitives for one PcbLib footprint.
 
-    The PcbLib must be the focused document in Altium.
+    The PcbLib must be the focused document in Altium. Each pad includes its
+    rotation in degrees, hole size in mm, and native plating flag.
 
     Args:
         footprint_name (str): Footprint name to inspect

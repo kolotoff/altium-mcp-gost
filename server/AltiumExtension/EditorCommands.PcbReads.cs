@@ -13,38 +13,61 @@ internal sealed partial class EditorCommands
             ?? throw new CommandUnavailable("The PCB has no V7 layer stack");
         var layers = new List<object>();
         long total = 0;
-        for (var layer = stack.FirstLayer(); layer is not null; layer = stack.NextLayer(layer))
+        var layer = stack.FirstLayer();
+        while (layer is not null)
         {
+            var next = stack.NextLayer(layer);
             int copper = layer.GetState_CopperThickness();
-            var dielectric = layer.Dielectric();
-            var type = dielectric?.GetState_DielectricType() ?? TDielectricType.eNoDielectric;
-            bool hasDielectric = type != TDielectricType.eNoDielectric;
-            int height = hasDielectric ? dielectric!.GetState_DielectricHeight() : 0;
-            string dielectricType = type switch
-            {
-                TDielectricType.eNoDielectric => "No Dielectric",
-                TDielectricType.eCore => "Core",
-                TDielectricType.ePrePreg => "PrePreg",
-                TDielectricType.eSurfaceMaterial => "Surface Material",
-                _ => "Unknown"
-            };
+            // The bottom copper can retain a stale dielectric. Rigid-flex material
+            // between two layers can have a positive height and no assigned type.
+            var dielectric = next is null ? null : layer.Dielectric();
+            int height = Math.Max(0, dielectric?.GetState_DielectricHeight() ?? 0);
             layers.Add(new
             {
                 layer_name = layer.GetState_LayerName(), layer_id = LayerName(new V7_Layer(layer.V6_LayerID())), material_type = "Copper",
                 copper_thickness_mils = copper / 10000m, copper_thickness_um = copper * .00254m,
-                dielectric_type = dielectricType,
-                dielectric_material = hasDielectric ? dielectric!.GetState_DielectricMaterial() ?? "" : "",
+                dielectric_type = height > 0 ? StackupDielectricType(dielectric!) : "No Dielectric",
+                dielectric_material = height > 0 ? dielectric!.GetState_DielectricMaterial() ?? "" : "",
                 dielectric_height_mils = height / 10000m, dielectric_height_um = height * .00254m,
-                dielectric_constant = hasDielectric ? dielectric!.GetState_DielectricConstant() : 0,
+                dielectric_constant = height > 0 ? dielectric!.GetState_DielectricConstant() : 0,
                 layer_order = layers.Count + 1
             });
             total += (long)copper + height;
+            layer = next;
         }
+        var top = StackupSurface(stack.GetState_DielectricTop(), out int topHeight);
+        var bottom = StackupSurface(stack.GetState_DielectricBottom(), out int bottomHeight);
+        long finished = total + topHeight + bottomHeight;
         return Success(new
         {
             total_layers = layers.Count, total_thickness_mils = total / 10000m,
-            total_thickness_mm = total * .00000254m, board_name = Path.GetFileName(board.GetState_FileName()), layers
+            total_thickness_mm = total * .00000254m,
+            thickness_without_soldermask_mils = total / 10000m, thickness_without_soldermask_mm = total * .00000254m,
+            thickness_with_soldermask_mils = finished / 10000m, thickness_with_soldermask_mm = finished * .00000254m,
+            top_surface_dielectric = top, bottom_surface_dielectric = bottom,
+            substack_count = board.GetState_MasterStack()?.SubstackCount() ?? 1,
+            board_name = Path.GetFileName(board.GetState_FileName()), layers
         });
+    }
+
+    private static string StackupDielectricType(IPCB_DielectricLayer dielectric) =>
+        dielectric.GetState_DielectricType() switch
+        {
+            TDielectricType.eCore => "Core",
+            TDielectricType.ePrePreg => "PrePreg",
+            TDielectricType.eSurfaceMaterial => "Surface Material",
+            _ => "Unspecified"
+        };
+
+    private static object? StackupSurface(IPCB_DielectricLayer? dielectric, out int height)
+    {
+        height = Math.Max(0, dielectric?.GetState_DielectricHeight() ?? 0);
+        return height == 0 ? null : new
+        {
+            type = StackupDielectricType(dielectric!), material = dielectric!.GetState_DielectricMaterial() ?? "",
+            height_mils = height / 10000m, height_um = height * .00254m,
+            dielectric_constant = dielectric.GetState_DielectricConstant()
+        };
     }
 
     private object ReadAllPcbNets()

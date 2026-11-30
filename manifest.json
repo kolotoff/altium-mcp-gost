@@ -464,6 +464,10 @@
       "description": "Return every footprint name in the currently active PCB footprint library"
     },
     {
+      "name": "inspect_library_components",
+      "description": "Page through the active PcbLib or SchLib catalog or check exact component names in one request"
+    },
+    {
       "name": "get_project_variant_materials",
       "description": "Audit resolved variant materials, including components without overrides"
     },

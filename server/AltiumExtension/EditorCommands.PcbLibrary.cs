@@ -77,7 +77,7 @@ internal sealed partial class EditorCommands
             return Error("Footprint not found.");
         var angles = footprint.GroupIterator_Create();
         if (angles is not null && PcbLibraryPrimitives(footprint, angles)
-                .Where(item => item.GetState_ObjectID() is TObjectId.eArcObject or TObjectId.eTextObject)
+                .Where(item => item.GetState_ObjectID() is TObjectId.eArcObject or TObjectId.eTextObject or TObjectId.ePadObject)
                 .Any(HasNonFiniteLibraryAngle))
             throw new CommandUnavailable("The footprint contains a non-finite native angle.");
 
@@ -112,7 +112,9 @@ internal sealed partial class EditorCommands
                     {
                         name = pad.GetState_Name(), layer, x_mm = LocalX(pad.GetState_XLocation()),
                         y_mm = LocalY(pad.GetState_YLocation()), top_x_size_mm = LibraryMm(pad.GetState_TopXSize()),
-                        top_y_size_mm = LibraryMm(pad.GetState_TopYSize()), top_shape = (int)pad.GetState_TopShape()
+                        top_y_size_mm = LibraryMm(pad.GetState_TopYSize()), top_shape = (int)pad.GetState_TopShape(),
+                        rotation_deg = ExactDelphiNumber(pad.GetState_Rotation()),
+                        hole_size_mm = LibraryMm(pad.GetState_HoleSize()), plated = pad.GetState_Plated()
                     });
                     break;
                 case TObjectId.eTrackObject:
@@ -189,6 +191,8 @@ internal sealed partial class EditorCommands
 
     private static bool HasNonFiniteLibraryAngle(IPCB_Primitive item)
     {
+        if (item.GetState_ObjectID() == TObjectId.ePadObject)
+            return !double.IsFinite(((IPCB_Pad)item).GetState_Rotation());
         if (item.GetState_ObjectID() == TObjectId.eArcObject)
         {
             var arc = (IPCB_Arc)item;
@@ -873,9 +877,24 @@ internal sealed partial class EditorCommands
                     rotation = LibraryNumber(fill.GetState_Rotation()), layer };
             case TObjectId.eTextObject:
                 var text = (IPCB_Text)item;
-                return new { type = "text", text = text.GetState_Text(), x = X(text.GetState_XLocation()), y = Y(text.GetState_YLocation()),
-                    size = LibraryMils(text.GetState_Size()), width = LibraryMils(text.GetState_Width()),
-                    rotation = LibraryNumber(text.GetState_Rotation()), layer, mirror = text.GetState_Mirror(), ttf = text.GetState_UseTTFonts() };
+                var result = new Dictionary<string, object>
+                {
+                    ["type"] = "text", ["text"] = text.GetState_Text(), ["x"] = X(text.GetState_XLocation()),
+                    ["y"] = Y(text.GetState_YLocation()), ["size"] = LibraryMils(text.GetState_Size()),
+                    ["width"] = LibraryMils(text.GetState_Width()), ["rotation"] = LibraryNumber(text.GetState_Rotation()),
+                    ["layer"] = layer, ["mirror"] = text.GetState_Mirror(), ["ttf"] = text.GetState_UseTTFonts()
+                };
+                if (text is IPCB_Text3 snapping && snapping.GetState_AdvanceSnapping())
+                {
+                    int index = Array.IndexOf(PcbTextAnchors, text.GetState_TTFInvertedTextJustify());
+                    if (index >= 0)
+                    {
+                        result["justification"] = TextJustifications[index];
+                        result["anchor_x"] = X(snapping.GetState_SnapPointX());
+                        result["anchor_y"] = Y(snapping.GetState_SnapPointY());
+                    }
+                }
+                return result;
             case TObjectId.eRegionObject:
                 var region = (IPCB_Region)item;
                 var contour = region.GetMainContour();
@@ -986,11 +1005,18 @@ internal sealed partial class EditorCommands
         Dictionary<string, IPCB_LibComponent>? existing = null;
         IPCB_LibComponent? component = null;
         bool editing = false, shown = false, processing = false;
+        int pendingTextAnchors = 0;
         var modified = new Dictionary<string, IServerDocument>(StringComparer.OrdinalIgnoreCase);
         try
         {
             foreach (var row in specs)
             {
+                if (pendingTextAnchors != 0 && (row.Kind is "FOOTPRINT" or "EDITFOOTPRINT" ||
+                    row.Kind == "FPLIB" && !SamePcbLibraryPath(target!.Board.GetState_FileName(), row.Token(1))))
+                {
+                    AnchorNewFootprintTexts(target!, component!, pendingTextAnchors);
+                    pendingTextAnchors = 0;
+                }
                 if (row.Kind == "FPLIB")
                 {
                     string path = row.Token(1);
@@ -1087,7 +1113,13 @@ internal sealed partial class EditorCommands
                 {
                     try
                     {
-                        AddLibraryBatchGraphic(target, component, row, problems);
+                        if (row.Kind == "TEXT")
+                        {
+                            if (AddLibraryBatchText(target, component, row, problems))
+                                pendingTextAnchors++;
+                        }
+                        else
+                            AddLibraryBatchGraphic(target, component, row, problems);
                     }
                     catch (Exception error) when (IsLibraryBatchInputError(error))
                     {
@@ -1095,6 +1127,8 @@ internal sealed partial class EditorCommands
                     }
                 }
             }
+            if (pendingTextAnchors != 0)
+                AnchorNewFootprintTexts(target!, component!, pendingTextAnchors);
         }
         finally
         {
@@ -1256,18 +1290,6 @@ internal sealed partial class EditorCommands
                     fill.SetState_Rotation(row.Number(5)); fill.SetState_V7Layer(LibraryBatchLayer(row.Token(6)));
                 });
                 break;
-            case "TEXT":
-                AddLibraryPrimitive(target, component, TObjectId.eTextObject, primitive =>
-                {
-                    var text = (IPCB_Text)primitive;
-                    text.SetState_XLocation(row.Coord(1)); text.SetState_YLocation(row.Coord(2));
-                    text.SetState_Size(row.Coord(3)); text.SetState_Width(row.Coord(4));
-                    text.SetState_V7Layer(LibraryBatchLayer(row.Token(6)));
-                    text.SetState_Mirror(row.Token(7) == "1"); text.SetState_UseTTFonts(row.Token(8) == "1");
-                    text.SetState_Text(row.Field(9).Replace("<NL>", "\r\n", StringComparison.Ordinal));
-                    text.SetState_Rotation(row.Number(5));
-                });
-                break;
             case "VIA":
                 AddLibraryPrimitive(target, component, TObjectId.eViaObject, primitive =>
                 {
@@ -1303,6 +1325,76 @@ internal sealed partial class EditorCommands
                     region.SetState_Kind(kind);
                 });
                 break;
+        }
+    }
+
+    // Indexed like the schematic justification names, from bottom-left to top-right.
+    private static readonly TTextAutoposition[] PcbTextAnchors =
+    [
+        TTextAutoposition.eAutoPos_BottomLeft, TTextAutoposition.eAutoPos_BottomCenter, TTextAutoposition.eAutoPos_BottomRight,
+        TTextAutoposition.eAutoPos_CenterLeft, TTextAutoposition.eAutoPos_CenterCenter, TTextAutoposition.eAutoPos_CenterRight,
+        TTextAutoposition.eAutoPos_TopLeft, TTextAutoposition.eAutoPos_TopCenter, TTextAutoposition.eAutoPos_TopRight
+    ];
+
+    private static bool AddLibraryBatchText(ActivePcbLibrary target, IPCB_LibComponent component,
+        LibraryBatchRecord row, List<string> problems)
+    {
+        string justification = row.Token(10);
+        bool needsAnchor = false;
+        int x = row.Coord(1), y = row.Coord(2);
+        AddLibraryPrimitive(target, component, TObjectId.eTextObject, primitive =>
+        {
+            var text = (IPCB_Text)primitive;
+            text.SetState_XLocation(x); text.SetState_YLocation(y);
+            text.SetState_Size(row.Coord(3)); text.SetState_Width(row.Coord(4));
+            text.SetState_V7Layer(LibraryBatchLayer(row.Token(6)));
+            text.SetState_Mirror(row.Token(7) == "1"); text.SetState_UseTTFonts(row.Token(8) == "1");
+            text.SetState_Text(row.Field(9).Replace("<NL>", "\r\n", StringComparison.Ordinal));
+            text.SetState_Rotation(row.Number(5));
+            if (justification.Length == 0)
+                return;
+            int index = Array.FindIndex(TextJustifications, value => value.Equals(justification, StringComparison.OrdinalIgnoreCase));
+            if (index < 0)
+                problems.Add($"{component.GetState_Pattern()}: unknown justification {justification} for TEXT, left without one");
+            else if (text is IPCB_Text3 snapping)
+            {
+                snapping.SetState_AdvanceSnapping(true);
+                text.SetState_TTFInvertedTextJustify(PcbTextAnchors[index]);
+                needsAnchor = true;
+            }
+            else
+                problems.Add($"{component.GetState_Pattern()}: this editor does not support TEXT justification. Used the native text origin.");
+        });
+        return needsAnchor;
+    }
+
+    private static void AnchorNewFootprintTexts(ActivePcbLibrary target, IPCB_LibComponent component, int expected)
+    {
+        // The editor calculates snap points only after displaying the completed footprint.
+        target.Library.SetState_CurrentComponent(component);
+        if (target.Library.GetState_CurrentComponent()?.GetState_Pattern() != component.GetState_Pattern())
+            throw new InvalidOperationException("Altium did not activate the footprint for text anchoring.");
+        var iterator = component.GroupIterator_Create()
+            ?? throw new InvalidOperationException("Failed to create PCB library text iterator.");
+        // TEXT is accepted only in a newly created footprint. Only records with
+        // a valid justification enabled snapping. Confirm that set before moving it.
+        var texts = PcbLibraryPrimitives(component, iterator, TObjectId.eTextObject)
+            .OfType<IPCB_Text3>().Where(text => text.GetState_AdvanceSnapping()).ToArray();
+        if (texts.Length != expected)
+            throw new InvalidOperationException($"Expected {expected} justified texts in the new footprint, found {texts.Length}.");
+        foreach (var text in texts)
+        {
+            // Activating a footprint shifts its primitives into board coordinates.
+            // Its native text origins now carry the batch's requested points in that system.
+            int x = text.GetState_XLocation(), y = text.GetState_YLocation();
+            text.BeginModify();
+            try
+            {
+                text.SetState_SnapPointX(x);
+                text.SetState_SnapPointY(y);
+            }
+            finally { text.EndModify(); }
+            text.GraphicallyInvalidate();
         }
     }
 
@@ -1375,6 +1467,11 @@ internal sealed partial class EditorCommands
             return false;
         }
         var layer = LibraryBatchLayer(row.Token(2));
+        if (layer.IsNoLayer())
+        {
+            problems.Add($"{name}: unknown 3D model layer {row.Token(2)}");
+            return false;
+        }
         double rotationX = row.Number(3), rotationY = row.Number(4), rotationZ = row.Number(5);
         int z = row.Coord(6), x = row.Coord(7, optional: true), y = row.Coord(8, optional: true);
         if (shown)

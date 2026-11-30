@@ -1578,7 +1578,119 @@ begin
     end;
 end;
 
-// Extract the create PCB footprint logic
+// Read names directly from the editor without opening a document or selecting a library entry.
+function ExecuteInspectLibraryComponents(RequestData: TStringList): String;
+var
+    Doc : IServerDocument;
+    PcbLib : IPCB_Library;
+    PcbIter : IPCB_LibraryIterator;
+    Footprint : IPCB_LibComponent;
+    SchLib : ISch_Lib;
+    SchIter : ISch_Iterator;
+    Symbol : ISch_Component;
+    Names, Queries, Rows, Props, MatchProps : TStringList;
+    Path, Kind : String;
+    i, Index, Offset, Limit : Integer;
+begin
+    Result := 'ERROR: The requested library must be the active document.';
+    if Client.CurrentView = nil then Exit;
+    Doc := Client.CurrentView.OwnerDocument;
+    if Doc = nil then Exit;
+    Path := Doc.FileName;
+    if NormalizedPath(Path) <> NormalizedPath(RequestText(RequestData, 'library_path', '')) then Exit;
+    Kind := UpperCase(Doc.Kind);
+    Names := TStringList.Create;
+    Queries := TStringList.Create;
+    Rows := TStringList.Create;
+    Props := TStringList.Create;
+    MatchProps := TStringList.Create;
+    try
+        Result := 'ERROR: The active editor and native library must identify the same PcbLib or SchLib.';
+        if Kind = 'PCBLIB' then
+        begin
+            PcbLib := GetPcbLibSafe(0);
+            if PcbLib = nil then Exit;
+            if PcbLib.Board = nil then Exit;
+            if NormalizedPath(PcbLib.Board.FileName) <> NormalizedPath(Path) then Exit;
+            PcbIter := PcbLib.LibraryIterator_Create;
+            if PcbIter = nil then Exit;
+            try
+                PcbIter.SetState_FilterAll;
+                Footprint := PcbIter.FirstPCBObject;
+                while Footprint <> nil do
+                begin
+                    Names.Add(Footprint.Name);
+                    Footprint := PcbIter.NextPCBObject;
+                end;
+            finally
+                PcbLib.LibraryIterator_Destroy(PcbIter);
+            end;
+        end
+        else if Kind = 'SCHLIB' then
+        begin
+            if SchServer = nil then Exit;
+            SchLib := SchServer.GetCurrentSchDocument;
+            if SchLib = nil then Exit;
+            if SchLib.ObjectId <> eSchLib then Exit;
+            if NormalizedPath(SchLib.DocumentName) <> NormalizedPath(Path) then Exit;
+            SchIter := SchLib.SchLibIterator_Create;
+            if SchIter = nil then Exit;
+            try
+                SchIter.AddFilter_ObjectSet(MkSet(eSchComponent));
+                Symbol := SchIter.FirstSchObject;
+                while Symbol <> nil do
+                begin
+                    Names.Add(Symbol.LibReference);
+                    Symbol := SchIter.NextSchObject;
+                end;
+            finally
+                SchLib.SchIterator_Destroy(SchIter);
+            end;
+        end
+        else Exit;
+
+        AddJSONProperty(Props, 'library_path', Path);
+        AddJSONProperty(Props, 'kind', Kind);
+        AddJSONInteger(Props, 'total', Names.Count);
+        ExtractRequestArray(RequestData, 'names', Queries);
+        if Queries.Count > 0 then
+        begin
+            for i := 0 to Queries.Count - 1 do
+            begin
+                MatchProps.Clear;
+                AddJSONProperty(MatchProps, 'query', Queries[i]);
+                Index := Names.IndexOf(Queries[i]);
+                AddJSONBoolean(MatchProps, 'exists', Index >= 0);
+                if Index >= 0 then AddJSONProperty(MatchProps, 'name', Names[Index])
+                else AddJSONProperty(MatchProps, 'name', 'null', False);
+                Rows.Add(BuildJSONObject(MatchProps));
+            end;
+            Props.Add(BuildJSONArray(Rows, 'matches'));
+        end
+        else
+        begin
+            Offset := StrToInt(RequestText(RequestData, 'offset', '0'));
+            Limit := StrToInt(RequestText(RequestData, 'limit', '100'));
+            i := Offset;
+            while (i < Names.Count) and (Rows.Count < Limit) do
+            begin
+                Rows.Add('"' + JSONEscapeString(Names[i]) + '"');
+                i := i + 1;
+            end;
+            Props.Add(BuildJSONArray(Rows, 'names'));
+            if i < Names.Count then AddJSONInteger(Props, 'next_offset', i)
+            else AddJSONProperty(Props, 'next_offset', 'null', False);
+        end;
+        Result := BuildJSONObject(Props);
+    finally
+        MatchProps.Free;
+        Props.Free;
+        Rows.Free;
+        Queries.Free;
+        Names.Free;
+    end;
+end;
+
 function ExecuteCreatePCBFootprint(RequestData: TStringList): String;
 var
     ParamValue: String;
@@ -2209,6 +2321,8 @@ begin
             Result := SaveCurrentDocument(ROOT_DIR);
         'get_pcblib_footprints':
             Result := GetPCBLibraryFootprints(ROOT_DIR);
+        'inspect_library_components':
+            Result := ExecuteInspectLibraryComponents(RequestData);
         'get_pcblib_footprint_primitives':
             Result := ExecuteGetPCBLibraryFootprintPrimitives(RequestData);
         'create_pcb_footprint':
@@ -2502,7 +2616,7 @@ begin
                     ExecutePCBRouting(CommandResult)
                 else
                 begin
-                    if CommandType <> 'save_current_document' then
+                    if (CommandType <> 'save_current_document') and (CommandType <> 'inspect_library_components') then
                         EnsureDesignProjectFocused();
                     CommandResult := ExecuteCommand(CommandType);
                 end;

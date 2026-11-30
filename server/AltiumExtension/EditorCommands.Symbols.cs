@@ -144,21 +144,10 @@ internal sealed partial class EditorCommands
             if (name.Equals("COMMENT", StringComparison.OrdinalIgnoreCase))
                 continue;
 
-            var location = parameter.GetState_Location();
-            int fontId = parameter.GetState_FontId();
-            int justification = (int)parameter.GetState_Justification();
-            parameters.Add(new
-            {
-                name,
-                value = parameter.GetState_Text() ?? "",
-                visible = !parameter.GetState_IsHidden(),
-                x = SymbolMils(location.X),
-                y = SymbolMils(location.Y),
-                justification = justification >= 0 && justification < TextJustifications.Length
-                    ? TextJustifications[justification] : "",
-                autoposition = parameter.GetState_Autoposition(),
-                font = new { name = fontManager.GetState_FontName(fontId) ?? "", size = fontManager.GetState_Size(fontId) }
-            });
+            var row = DescribeSymbolText(parameter, fontManager);
+            row["name"] = name;
+            row["value"] = parameter.GetState_Text() ?? "";
+            parameters.Add(row);
         }
 
         var primitives = new List<object>();
@@ -183,9 +172,29 @@ internal sealed partial class EditorCommands
         result["description"] = component.GetState_ComponentDescription() ?? "";
         result["part_count"] = component.GetState_PartCountNoPart0();
         result["comment"] = new { text = comment?.GetState_Text() ?? "", visible = comment is not null && !comment.GetState_IsHidden() };
+        var designator = component.GetState_SchDesignator();
+        var reference = DescribeSymbolText(designator, fontManager);
+        reference["text"] = designator.GetState_Text() ?? "";
+        result["designator"] = reference;
         result["parameters"] = parameters;
         result["primitives"] = primitives;
         return result;
+    }
+
+    private static Dictionary<string, object?> DescribeSymbolText(ISch_Parameter parameter, ISch_FontManager fontManager)
+    {
+        var location = parameter.GetState_Location();
+        int fontId = parameter.GetState_FontId();
+        int justification = (int)parameter.GetState_Justification();
+        return new()
+        {
+            ["visible"] = !parameter.GetState_IsHidden(),
+            ["x"] = SymbolMils(location.X), ["y"] = SymbolMils(location.Y),
+            ["justification"] = justification >= 0 && justification < TextJustifications.Length
+                ? TextJustifications[justification] : "",
+            ["autoposition"] = parameter.GetState_Autoposition(),
+            ["font"] = new { name = fontManager.GetState_FontName(fontId) ?? "", size = fontManager.GetState_Size(fontId) }
+        };
     }
 
     private static IEnumerable<ISch_Parameter> OwnedSymbolParameters(ISch_GraphicalObject owner)
@@ -652,7 +661,8 @@ internal sealed partial class EditorCommands
     };
 
     private void CreateSymbolInLibrary(ISch_Lib library, IServerDocument document, SymbolCreateSpec spec,
-        ReferenceRules? referenceRules = null, Action<ISch_Component>? registerAfterActivation = null)
+        ReferenceRules? referenceRules = null, Action<ISch_Component>? registerAfterActivation = null,
+        IReadOnlyList<SymbolEdit>? designators = null)
     {
         var server = SCH.GlobalVars.SchServer;
         var robot = server.GetState_RobotManager();
@@ -671,6 +681,9 @@ internal sealed partial class EditorCommands
                 DrawReferenceSymbol(server, reference, component, spec, referenceRules);
             else
                 DrawExplicitSymbol(server, component, spec);
+            if (designators is not null)
+                foreach (var edit in designators)
+                    WriteSymbolDesignator(component.GetState_SchDesignator(), edit);
             AddSymbolFootprint(component, spec.Footprint);
 
             if (replaced is not null)
@@ -993,42 +1006,63 @@ internal sealed partial class EditorCommands
         return true;
     }
 
-    private static void SetManagedSymbolComment(ISch_Lib library, ISch_Component component,
+    private static void WriteSymbolDesignator(ISch_Parameter designator, SymbolEdit edit)
+    {
+        if (edit.First.Length != 0)
+            designator.SetState_Text(edit.First);
+        if (edit.Autoposition is { } auto)
+            designator.SetState_Autoposition(auto);
+        if (edit.Position is { } position)
+            designator.SetState_Location(position);
+        if (edit.Justification is { } justification)
+            designator.SetState_Justification(justification);
+        if (edit.FontName is not null)
+        {
+            int id = SCH.GlobalVars.SchServer.GetState_FontManager()
+                .GetFontID(edit.FontSize, 0, false, false, false, false, edit.FontName);
+            if (id >= 0)
+                designator.SetState_FontId(id);
+        }
+    }
+
+    private static void SetManagedSymbolText(ISch_Lib library, ISch_Component component,
         ISch_RobotManager robot, SymbolEdit edit)
     {
-        var comment = component.GetState_SchComment();
-        ChangeSymbolItem(robot, component, () =>
+        bool reference = edit.Kind == "DESIGNATOR";
+        void Write(ISch_Parameter item)
         {
-            comment.SetState_Text(edit.First);
-            comment.SetState_IsHidden(!edit.Visible);
-        });
+            if (reference)
+                WriteSymbolDesignator(item, edit);
+            else
+            {
+                item.SetState_Text(edit.First);
+                item.SetState_IsHidden(!edit.Visible);
+            }
+        }
+        ChangeSymbolItem(robot, component, () => Write(reference ? component.GetState_SchDesignator() : component.GetState_SchComment()));
         var current = library.GetState_Current_SchComponent();
         if (current is null || !SameSchematicObject(component, current))
             return;
         var iterator = library.SchLibIterator_Create();
-        ISch_Parameter? editorComment = null;
+        ISch_Parameter? editorText = null;
         try
         {
-            iterator.AddFilter_ObjectSet(new TObjectSet(TObjectId.eParameter));
+            iterator.AddFilter_ObjectSet(new TObjectSet(reference ? TObjectId.eDesignator : TObjectId.eParameter));
             for (var item = iterator.FirstSchObject(); item is not null; item = iterator.NextSchObject())
             {
                 var parameter = (ISch_Parameter)item;
                 var owner = parameter.GetState_SchBasicContainer();
                 if (owner is not null && SameSchematicObject(owner, library) &&
-                    string.Equals(parameter.GetState_Name(), "COMMENT", StringComparison.OrdinalIgnoreCase))
-                    editorComment = parameter;
+                    (reference || string.Equals(parameter.GetState_Name(), "COMMENT", StringComparison.OrdinalIgnoreCase)))
+                    editorText = parameter;
             }
         }
         finally
         {
             library.SchIterator_Destroy(ref iterator);
         }
-        if (editorComment is not null)
-            ChangeSymbolItem(robot, editorComment, () =>
-            {
-                editorComment.SetState_Text(edit.First);
-                editorComment.SetState_IsHidden(!edit.Visible);
-            });
+        if (editorText is not null)
+            ChangeSymbolItem(robot, editorText, () => Write(editorText));
     }
 
     private static void ChangeSymbolItem(ISch_RobotManager robot, ISch_BasicContainer item, Action change)

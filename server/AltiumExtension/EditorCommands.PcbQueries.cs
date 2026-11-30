@@ -28,12 +28,12 @@ internal sealed partial class EditorCommands
             return failure!;
         mm = QueryLayerNames(board, mm);
         mil = QueryLayerNames(board, mil);
-        var literalQuery = PrepareLiteralQuery(board, mm, mil);
+        var engine = QueryExpressionManager(board, mm, mil);
         return WithQuerySelection(board, markNativeStarted, (saved, view) =>
         {
-            string unit = QueryEngineUnit(board, saved, view);
+            string unit = QueryEngineUnit(board, saved, view, engine);
             string expression = unit == "mil" ? mil : mm;
-            var items = RunNativeBoardQuery(saved, view, expression, literalQuery);
+            var items = RunNativeBoardQuery(saved, view, expression, engine);
             return (Unit: unit, Expression: expression, Items: items);
         }, captured =>
         {
@@ -91,13 +91,13 @@ internal sealed partial class EditorCommands
         aMil = QueryLayerNames(board, aMil);
         bMm = QueryLayerNames(board, bMm);
         bMil = QueryLayerNames(board, bMil);
-        var literalQuery = PrepareLiteralQuery(board, aMm, aMil, bMm, bMil);
+        var engine = QueryExpressionManager(board, aMm, aMil, bMm, bMil);
         return WithQuerySelection(board, markNativeStarted, (saved, view) =>
         {
-            bool mil = QueryEngineUnit(board, saved, view) == "mil";
-            var a = RunNativeBoardQuery(saved, view, mil ? aMil : aMm, literalQuery);
+            bool mil = QueryEngineUnit(board, saved, view, engine) == "mil";
+            var a = RunNativeBoardQuery(saved, view, mil ? aMil : aMm, engine);
             var b = unary ? new List<IPCB_Primitive>() :
-                RunNativeBoardQuery(saved, view, mil ? bMil : bMm, literalQuery);
+                RunNativeBoardQuery(saved, view, mil ? bMil : bMm, engine);
             return (A: a, B: b);
         }, captured =>
         {
@@ -222,7 +222,7 @@ internal sealed partial class EditorCommands
         {
             return QueryRecoveryError(path, error.Message);
         }
-        if (queryFailure is LiteralPcbQueryError)
+        if (queryFailure is PcbExpressionError)
             return Error($"Altium could not read the expression: {queryFailure.Message}");
         if (queryFailure is not null)
             return Error($"PCB query failed: {queryFailure.Message}");
@@ -384,16 +384,16 @@ internal sealed partial class EditorCommands
     }
 
     private static List<IPCB_Primitive> RunNativeBoardQuery(SavedQuerySelection saved, IServerDocumentView view,
-        string expression, LiteralPcbQuery? literalQuery = null)
+        string expression, PcbExpressionManager? engine)
     {
         saved.Board.SelectedObjects_Clear();
-        saved.FilterNeedsClear = true;
         try
         {
-            if (expression.Contains('|'))
-                (literalQuery ?? throw new InvalidOperationException("PCB query introduced a literal pipe")).Select(expression);
+            if (engine is not null)
+                engine.Select(expression);
             else
             {
+                saved.FilterNeedsClear = true;
                 var arguments = new ParameterList();
                 arguments.AddParameter("Apply", "True");
                 arguments.AddParameter("Expr", expression);
@@ -405,7 +405,8 @@ internal sealed partial class EditorCommands
         finally
         {
             saved.Board.SelectedObjects_Clear();
-            ClearNativeQueryFilter(saved, view);
+            if (saved.FilterNeedsClear)
+                ClearNativeQueryFilter(saved, view);
         }
     }
 
@@ -427,15 +428,25 @@ internal sealed partial class EditorCommands
             ? current : server?.GetPCBBoardByPath(requested);
         if (board is not null && (requested.Length == 0 || ProjectPathsMatch(board.GetState_FileName(), requested)) &&
             string.Equals(Path.GetExtension(board.GetState_FileName()), ".PcbDoc", StringComparison.OrdinalIgnoreCase))
-            _ = GetLiteralQuery(board);
+            _ = GetQueryExpressionManager(board);
         // An unopened PCB has no expression manager to inspect. The exact editor
         // is checked after opening, when the request is already marked started.
     }
 
-    private static LiteralPcbQuery? PrepareLiteralQuery(IPCB_Board board, params string[] expressions) =>
-        expressions.Any(expression => expression.Contains('|')) ? GetLiteralQuery(board) : null;
+    private static PcbExpressionManager? QueryExpressionManager(IPCB_Board board, params string[] expressions)
+    {
+        try
+        {
+            return GetQueryExpressionManager(board);
+        }
+        catch (CommandUnavailable) when (!expressions.Any(expression => expression.Contains('|')))
+        {
+            // Older SDKs can still run expressions representable in a PCB process parameter list.
+            return null;
+        }
+    }
 
-    private static LiteralPcbQuery GetLiteralQuery(IPCB_Board board)
+    private static PcbExpressionManager GetQueryExpressionManager(IPCB_Board board)
     {
         try
         {
@@ -443,29 +454,30 @@ internal sealed partial class EditorCommands
             var manager = PcbNativeInterface<RT_PCB.IPCB_BoardEx>(board).GetExpressionManager();
             if (manager is null)
                 throw new CommandUnavailable("The installed SDK returned no PCB expression manager");
-            return new LiteralPcbQuery(nativeBoard, manager);
+            return new PcbExpressionManager(nativeBoard, manager);
         }
         catch (Exception error) when (IsUnavailablePcbInterface(error))
         {
-            CSharpPlugin.SdkStartupLog.Write($"Literal PCB query preflight failed: {error.Message}");
-            throw new CommandUnavailable("The installed SDK PCB query command cannot pass a literal '|' in an expression");
+            CSharpPlugin.SdkStartupLog.Write($"PCB expression manager unavailable: {error.Message}");
+            throw new CommandUnavailable("The installed SDK has no expression manager for literal PCB query text");
         }
     }
 
-    private sealed class LiteralPcbQueryError(string message) : Exception(message);
+    private sealed class PcbExpressionError(string message) : Exception(message);
 
-    private sealed record LiteralPcbQuery(RT_PCB.IPCB_Board Board, RT_PCB.IPCB_ExpressionManager Manager)
+    private sealed record PcbExpressionManager(RT_PCB.IPCB_Board Board, RT_PCB.IPCB_ExpressionManager Manager)
     {
         internal void Select(string expression)
         {
             if (!Manager.IsExpressionValid(expression, Board, out _, out _, out string error))
-                throw new LiteralPcbQueryError(string.IsNullOrEmpty(error) ? "The native PCB expression is invalid." : error);
+                throw new PcbExpressionError(string.IsNullOrEmpty(error) ? "The native PCB expression is invalid." : error);
             Manager.HighlightByExpression(expression, Board,
                 new RT_Workspace.THighlightMethodSet(RT_Workspace.THighlightMethod.eHighlight_Select));
         }
     }
 
-    private static string QueryEngineUnit(IPCB_Board board, SavedQuerySelection saved, IServerDocumentView view)
+    private static string QueryEngineUnit(IPCB_Board board, SavedQuerySelection saved, IServerDocumentView view,
+        PcbExpressionManager? engine)
     {
         var via = BoardObjects(board, TObjectId.eViaObject).FirstOrDefault() as IPCB_Via;
         var track = via is null ? BoardObjects(board, TObjectId.eTrackObject).FirstOrDefault() as IPCB_Track : null;
@@ -480,9 +492,9 @@ internal sealed partial class EditorCommands
             string high = (value * 1.001).ToString("0.######", CultureInfo.InvariantCulture);
             return $"{kind} And ({property} > {low}) And ({property} < {high})";
         }
-        if (RunNativeBoardQuery(saved, view, Probe(EDP.Utils.CoordToMMs(size))).Count > 0)
+        if (RunNativeBoardQuery(saved, view, Probe(EDP.Utils.CoordToMMs(size)), engine).Count > 0)
             return "mm";
-        return RunNativeBoardQuery(saved, view, Probe(EDP.Utils.CoordToMils(size))).Count > 0 ? "mil" : "";
+        return RunNativeBoardQuery(saved, view, Probe(EDP.Utils.CoordToMils(size)), engine).Count > 0 ? "mil" : "";
     }
 
     private static string QueryLayerNames(IPCB_Board board, string expression)

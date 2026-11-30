@@ -10,7 +10,8 @@ internal sealed partial class EditorCommands
 {
     private sealed record SymbolEdit(string Kind, string First, string Second = "", string Third = "",
         bool Visible = false, DXP.Point? Position = null, TTextJustification? Justification = null,
-        string? FontName = null, int FontSize = 0, TIeeeSymbol Symbol = TIeeeSymbol.eNoSymbol);
+        string? FontName = null, int FontSize = 0, TIeeeSymbol Symbol = TIeeeSymbol.eNoSymbol,
+        bool? Autoposition = null);
 
     private object CreateSymbolsBatch(JsonElement parameters, string requestId, Action markNativeStarted)
     {
@@ -77,7 +78,7 @@ internal sealed partial class EditorCommands
                         else
                             problems.Add($"line {index + 1}: {kind} only belongs to a SYMBOL");
                         break;
-                    case "COMMENT" or "DESCRIPTION" or "SYMPARAM" or "PINPARAM" or "PINDESC" or "PINSYMBOL" or "PINFUNC":
+                    case "COMMENT" or "DESCRIPTION" or "DESIGNATOR" or "SYMPARAM" or "PINPARAM" or "PINDESC" or "PINSYMBOL" or "PINFUNC":
                         if (name.Length != 0)
                             edits.Add(fields);
                         else
@@ -164,13 +165,20 @@ internal sealed partial class EditorCommands
                     }
                 }
 
-                // Applying a separate edit to a published symbol interrupts the creation journal.
+                // Set the built-in reference text before publication so creation Undo
+                // includes it, including when several symbols share a batch.
+                var designators = new List<SymbolEdit>();
+                foreach (var fields in edits.Where(row => row[0].Trim().Equals("DESIGNATOR", StringComparison.OrdinalIgnoreCase)))
+                    designators.Add(ReadSymbolEdit(fields, name, problems)!);
+                edits.RemoveAll(row => row[0].Trim().Equals("DESIGNATOR", StringComparison.OrdinalIgnoreCase));
+
+                // Only DESCRIPTION rows remain when this batch supports grouped creation Undo.
                 if (creationsForUndo is not null && edits.Count != 0)
                     spec = spec with { Description = SymbolField(edits[^1], 1) };
 
                 markNativeStarted();
                 CreateSymbolInLibrary(destination.Library, destination.Document, spec,
-                    registerAfterActivation: creationsForUndo is null ? null : creationsForUndo.Add);
+                    registerAfterActivation: creationsForUndo is null ? null : creationsForUndo.Add, designators: designators);
                 created++;
                 if (creationsForUndo is not null || edits.Count == 0)
                     return;
@@ -289,22 +297,25 @@ internal sealed partial class EditorCommands
             }
             return new SymbolEdit(kind, first.Trim(), key, Symbol: symbol);
         }
-        if (kind != "SYMPARAM")
+        bool designator = kind == "DESIGNATOR";
+        if (kind != "SYMPARAM" && !designator)
             return new SymbolEdit(kind, first.Trim(), second, third);
 
         string parameterName = first.Trim();
+        string recordName = designator ? kind : $"SYMPARAM {parameterName}";
+        int xIndex = designator ? 2 : 4;
         TTextJustification? justification = null;
-        string justify = SymbolField(fields, 6).Trim();
+        string justify = SymbolField(fields, xIndex + 2).Trim();
         if (justify.Length != 0)
         {
             int index = Array.FindIndex(TextJustifications, value =>
                 string.Equals(value, justify, StringComparison.OrdinalIgnoreCase));
             if (index < 0)
-                problems.Add($"{componentName}: unknown justification {justify} for SYMPARAM {parameterName}");
+                problems.Add($"{componentName}: unknown justification {justify} for {recordName}");
             else
                 justification = (TTextJustification)index;
         }
-        string spec = SymbolField(fields, 7).Trim();
+        string spec = SymbolField(fields, xIndex + 3).Trim();
         string? font = null;
         int size = 0;
         if (spec.Length != 0)
@@ -314,11 +325,23 @@ internal sealed partial class EditorCommands
             string sizeText = spec[(separator + 1)..].Trim();
             if (name.Length == 0 || sizeText.Length is < 1 or > 3 ||
                 !sizeText.All(char.IsAsciiDigit) || !int.TryParse(sizeText, out size) || size < 1)
-                problems.Add($"{componentName}: font {spec} for SYMPARAM {parameterName} is not <font name>:<size>");
+                problems.Add($"{componentName}: font {spec} for {recordName} is not <font name>:<size>");
             else
                 font = name;
         }
-        DXP.Point? position = SymbolField(fields, 4).Trim().Length == 0 ? null : ReadSymbolPoint(fields, 4);
+        if (designator)
+        {
+            bool hasX = second.Trim().Length != 0, hasY = third.Trim().Length != 0;
+            if (hasX != hasY)
+                problems.Add($"{componentName}: DESIGNATOR needs both x and y, location not changed");
+            string auto = SymbolField(fields, 6).Trim();
+            if (auto is not ("" or "0" or "1"))
+                problems.Add($"{componentName}: DESIGNATOR autoposition is 1 or 0, not {auto}");
+            return new SymbolEdit(kind, parameterName, Position: hasX && hasY ? ReadSymbolPoint(fields, xIndex) : null,
+                Justification: justification, FontName: font, FontSize: size,
+                Autoposition: auto switch { "1" => true, "0" => false, "" when hasX && hasY => false, _ => null });
+        }
+        DXP.Point? position = SymbolField(fields, xIndex).Trim().Length == 0 ? null : ReadSymbolPoint(fields, xIndex);
         return new SymbolEdit(kind, parameterName, second, Visible: third.Trim() == "1",
             Position: position, Justification: justification, FontName: font, FontSize: size);
     }
@@ -345,8 +368,8 @@ internal sealed partial class EditorCommands
             {
                 switch (edit.Kind)
                 {
-                    case "COMMENT":
-                        SetManagedSymbolComment(library, component, robot, edit);
+                    case "COMMENT" or "DESIGNATOR":
+                        SetManagedSymbolText(library, component, robot, edit);
                         break;
                     case "DESCRIPTION":
                         ChangeSymbolItem(robot, component, () => component.SetState_ComponentDescription(edit.First));

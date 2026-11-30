@@ -495,6 +495,7 @@ begin
     // Commands that handle their own document management - skip focusing
     if (CommandName = 'project_variant_maintenance') or
        (CommandName = 'save_current_document') or
+       (CommandName = 'inspect_library_components') or
        (CommandName = 'move_pcb_library_mechanical_layers') or
        (CommandName = 'search_library_symbol') or
        (CommandName = 'release_outjob') or

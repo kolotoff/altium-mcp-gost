@@ -120,6 +120,7 @@ class BundleTests(unittest.TestCase):
             "get_board_summary": "GetBoardSummary",
             "get_schematic_pins": "GetSchematicPins",
             "get_pcblib_footprints": "GetPCBLibraryFootprints",
+            "inspect_library_components": "ExecuteInspectLibraryComponents",
             "save_current_document": "SaveCurrentDocument",
         }
         with tempfile.TemporaryDirectory() as directory:
@@ -134,12 +135,35 @@ class BundleTests(unittest.TestCase):
                     self.assertNotIn("'create_symbols_batch':", text)
                     self.assertEqual(defined_before_use(text), [])
             save = sb.ensure_bundle(project, directory, command="save_current_document")
-            self.assertIn("if CommandType <> 'save_current_document' then\n"
+            self.assertIn("if (CommandType <> 'save_current_document') then\n"
                           "                    EnsureDesignProjectFocused();",
                           save.read_text(encoding="latin-1"))
             for command in ("missing_branch", "../get_board_summary"):
                 with self.subTest(command=command), self.assertRaises(ValueError):
                     sb.ensure_bundle(project, directory, command=command)
+
+    def test_footprint_text_bundles_include_shared_justification_names(self):
+        project = HERE.parent / "AltiumScript" / "Altium_API.PrjScr"
+        units = sb.project_units(project)
+        for command, required in [
+            ("create_footprints_batch", "JustificationValue"),
+            ("get_footprint_primitives", "JustificationName"),
+        ]:
+            with self.subTest(command=command):
+                source = sb.bundle_text(units, command)
+                self.assertIn(f"function {required}(", source)
+                self.assertEqual(defined_before_use(source), [])
+
+    def test_footprint_batch_stops_after_partial_anchor_failure(self):
+        # A second pass would treat the already shifted origins as new anchors.
+        path = HERE.parent / "AltiumScript" / "pcb_utils.pas"
+        batch = path.read_text(encoding="latin-1").split("function CreateFootprintsBatch(", 1)[1].split("\nend;", 1)[0]
+        self.assertEqual(batch.count("AnchorJustifiedTexts("), 1)
+        self.assertRegex(batch, r"NeedSnap := False;\s*AnchorError := '';\s*try\s*if not AnchorJustifiedTexts\(")
+        self.assertRegex(batch, r"Aborted := True;\s*end;\s*if Aborted then Break;")
+        self.assertIn("if Processing then PCBServer.PostProcess;", batch)
+        self.assertIn("AddJSONBoolean(ResultProps, 'success', False);", batch)
+        self.assertNotIn("Text.AdvanceSnapping", batch)
 
     def test_resident_groups_claim_only_their_own_requests(self):
         project = HERE.parent / "AltiumScript" / "Altium_API.PrjScr"

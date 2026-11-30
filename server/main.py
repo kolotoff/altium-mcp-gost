@@ -856,15 +856,78 @@ class AltiumBridge:
                 return {"success": False, "error": preflight_error}
             response = await self._try_managed_locked(command, params, timeout, watcher=watcher, preflight=preflight)
             if response is None:
+                journals = []
+                editor_pid = None
+                if command in {"query_objects", "which_rule"} and Path(self.config.script_path).resolve() == DEFAULT_SCRIPT_PATH.resolve():
+                    journals = list(_scoped_query_journals())
+                    if journals:
+                        editor_pid = self._single_query_editor()
+                        if editor_pid:
+                            params = {**params, "query_journal_context": "current" if params.get("board_path") else "open"}
                 if watcher is None:
                     response = await self._execute_command_locked(command, params, timeout)
                 else:
                     response = await self._execute_watched(command, params, timeout, watcher)
+                if editor_pid:
+                    self._retire_stale_query_journals(response, params, journals, editor_pid)
             elif command == "pcb_routing" and self._needs_routing_inventory(response):
                 response = await self._complete_routing_inventory(params, timeout, response)
         except (OSError, ValueError) as error:
             return {"success": False, "error": str(error), "execution_state": "inspect_pending_receipt"}
         return _lift_failed_result(response)
+
+    def _single_query_editor(self):
+        try:
+            pids = win_processes.pids_by_name("X2.EXE")
+            if len(pids) == 1 and os.path.samefile(win_processes.image_path(pids[0]), self.config.altium_exe_path):
+                return pids[0]
+        except OSError as error:
+            logger.warning("Could not identify the editor owning PCB query journals: %s", error)
+        return None
+
+    def _retire_stale_query_journals(self, response, params, journals, editor_pid):
+        result = response.get("result")
+        if not isinstance(result, dict):
+            return
+        context = result.pop("query_journal_context", None)
+        if not (response.get("success") and result.get("success") and isinstance(context, dict)):
+            return
+        if not isinstance(result.get("board"), str) or not isinstance(context.get("board"), str):
+            return
+        board = Path(result["board"])
+        current = context.get("current")
+        if (not board.is_absolute() or board.suffix.lower() != ".pcbdoc"
+                or board != Path(context["board"])
+                or (params.get("board_path") and board != Path(params["board_path"]))
+                or not isinstance(current, str) or not _QUERY_JOURNAL_NAME.fullmatch(current)
+                or self._single_query_editor() != editor_pid):
+            return
+        # The script restored its own journal before returning. A different
+        # native instance at the same path cannot consume the older addresses.
+        open_boards = None
+        inventory = context.get("inventory", {})
+        documents = inventory.get("documents") if isinstance(inventory, dict) and inventory.get("success") else None
+        if isinstance(documents, list) and all(isinstance(d, dict) and isinstance(d.get("path"), str)
+                                               and d["path"] for d in documents):
+            paths = {Path(d["path"]) for d in documents if Path(d["path"]).suffix.lower() == ".pcbdoc"}
+            if board in paths and all(p.is_absolute() for p in paths):
+                open_boards = paths
+        for journal in journals:
+            if journal.name == current:
+                continue
+            try:
+                if journal.is_symlink():
+                    continue
+                owner = _query_journal_board(read_altium_text(journal).splitlines())
+                if owner is None:
+                    continue
+                if owner == board or (open_boards is not None and owner not in open_boards):
+                    journal.unlink()
+                    logger.info("Retired a superseded PCB query journal for %s", owner)
+            except FileNotFoundError:
+                pass  # The script consumed the current record.
+            except OSError as error:
+                logger.warning("Could not retire PCB query journal %s: %s", journal, error)
 
     @staticmethod
     def _needs_routing_inventory(response):
@@ -1003,7 +1066,7 @@ class AltiumBridge:
         routing_operation = params.get("operation") if command == "pcb_routing" else None
         managed_routing = routing_operation in ("batch", "snapshot", "rules", "select", "native_drc", "polygon", "undo", "repour")
         managed_command = f"pcb_routing_{routing_operation}" if managed_routing else command
-        if command in {"query_objects", "which_rule", "query_restore"} and (EXCHANGE_DIR / "query_selection.txt").is_file():
+        if command in {"query_objects", "which_rule", "query_restore"} and _script_query_recovery_pending(params):
             # The resident selection journal stores native addresses owned by the resident implementation.
             return None
         workflow = _resident_workflow.get()
@@ -4919,6 +4982,50 @@ async def modify_pcb_objects(ctx: Context, kinds: list = None, net: str = "", la
 
 MUTATING_COMMANDS.add("edit_pcb_objects")
 
+_QUERY_JOURNAL_NAME = re.compile(r"-?[0-9]+\.-?[0-9]+\.txt")
+
+
+def _query_journal_board(lines: list[str]) -> Optional[Path]:
+    """Owner of a complete selection-only or highlight-mode journal."""
+    if not lines or any(c in lines[0] for c in '*?"<>|\ufffd'):
+        return None
+    board = Path(lines[0])
+    if not board.is_absolute() or board.suffix.lower() != ".pcbdoc":
+        return None
+    # The original journal had only selected addresses after the path.
+    start = 1
+    address = r"-?[0-9]+"
+    if len(lines) > 1 and lines[1] in {"MODE 0", "MODE 1", "MODE 2"}:
+        start = 2
+        if lines[1] == "MODE 2":
+            address = r"(?:H )?-?[0-9]+"
+    if any(not re.fullmatch(address, line) for line in lines[start:]):
+        return None
+    return board
+
+
+def _scoped_query_journals():
+    return (p for p in (EXCHANGE_DIR / "query_selections").glob("*.txt")
+            if _QUERY_JOURNAL_NAME.fullmatch(p.name) and not p.is_symlink() and p.is_file())
+
+
+def _script_query_recovery_pending(params: dict) -> bool:
+    """Let the script that owns the saved native selection recover it."""
+    requested = params.get("board_path")
+    legacy = EXCHANGE_DIR / "query_selection.txt"
+    for journal in (legacy, *_scoped_query_journals()):
+        if not journal.is_file():
+            continue
+        if not requested:
+            return True
+        try:
+            saved = read_altium_text(journal).partition("\n")[0].rstrip("\r")
+        except OSError:
+            return True
+        if not saved or Path(saved) == Path(requested):
+            return True
+    return False
+
 async def _run_query(command: str, params: dict) -> Tuple[Optional[dict], str]:
     """Run a query command, answering Altium's parse error dialog if one opens.
 
@@ -4936,7 +5043,7 @@ async def _run_query(command: str, params: dict) -> Tuple[Optional[dict], str]:
         message = "Altium could not evaluate the expression: " + errors[0]
         if response.get("execution_state") in ("unknown", "inspect_pending_receipt"):
             return None, f"{message}. {error}"
-        if response.get("aborted") or (EXCHANGE_DIR / "query_selection.txt").is_file():
+        if response.get("aborted") or _script_query_recovery_pending(params):
             _, restore_error = await _bridge_json("query_restore", {"board_path": params.get("board_path", "")})
             if restore_error:
                 message += (f". The user's selection could not be restored ({restore_error}); "
@@ -4987,10 +5094,10 @@ async def query_objects(ctx: Context, expression: str, area: list = None, unit: 
     commas included (InNet('D0,1'), Comment = '4.7uF 2.2mm').
 
     The managed PCB data model evaluates the query while preserving the
-    user's selection and applied PCB Filter mask. On older SDKs and the
-    script fallback, evaluation uses the selection and can clear an applied
-    filter. Selection restoration on those paths requires the PCB Selection
-    Filter to allow each object's kind.
+    user's selection and applied PCB Filter mask. Older SDKs and the script
+    fallback collect matches through a temporary selection, preserve the
+    applied mask and restore the original native selection. A fallback query
+    can still clear the separate Dim display mode.
 
     Args:
         expression (str): The query.

@@ -133,7 +133,7 @@ internal sealed partial class EditorCommands
         var rules = BoardObjects(board, TObjectId.eRuleObject).Cast<IPCB_Rule>().Select(rule => new
         {
             name = rule.GetState_Name() ?? "",
-            enabled = rule.GetState_Enabled(),
+            enabled = rule.GetState_DRCEnabled(),
             priority = rule.Priority(),
             descriptor = rule.GetState_DescriptorString() ?? "",
             rule_kind = rule.GetState_ShortDescriptorString() ?? "",

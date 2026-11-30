@@ -2241,7 +2241,7 @@ begin
             try
                 // Add rule descriptor
                 AddJSONProperty(RuleProps, 'name', Rule.Name);
-                AddJSONBoolean(RuleProps, 'enabled', Rule.Enabled);
+                AddJSONBoolean(RuleProps, 'enabled', Rule.DRCEnabled);
                 AddJSONInteger(RuleProps, 'priority', Rule.Priority);
                 AddJSONProperty(RuleProps, 'descriptor', Rule.Descriptor);
                 AddJSONProperty(RuleProps, 'rule_kind', Rule.GetState_ShortDescriptorString);
@@ -15646,18 +15646,12 @@ begin
     end;
 end;
 
-// Altium's query engine, as the PCB Filter panel runs it: PCB:RunQuery with
-// Apply selects the objects an expression matches, which are read from the
-// selection. The engine reads bare numbers in its own unit, which is not the
-// board's display unit (a board shown in mil queried in mm), so it is found
-// once per call by asking for a known via or track size.
+// Altium's expression manager and the older PCB:RunQuery process both
+// collect matches through the board selection. A known via or track size
+// identifies the engine's dimensional unit independently of the display unit.
 //
-// Queries change the selection and apply a filter. Each call saves the
-// user's selection first, in memory and as object addresses in StoreFile,
-// and selects it again and clears the filter when done. A call the server
-// stops (an expression Altium cannot evaluate) never gets there: query_restore,
-// or the next query call, selects it again from StoreFile. A filter the user
-// had applied cannot be read by a script, so it is cleared, not restored.
+// The unrestricted process can also select non-graphical objects such as
+// rules. Journal the current selection and highlights before it replaces them.
 
 // Number as the query engine reads it: always a dot, whatever the locale
 function QueryNumber(V: Double): String;
@@ -15665,113 +15659,366 @@ begin
     Result := StringReplace(FormatFloat('0.######', V), DecimalSeparator, '.', REPLACEALL);
 end;
 
-procedure QueryClearFilter(Dummy: Integer);
+// Older hosts can still evaluate the expression through PCB:RunQuery if
+// they do not expose the parser. The server watches that path for dialogs.
+function QuerySyntaxError(Board: IPCB_Board; Expr: String; var Manager: Variant): String;
+var
+    Row, Col : Integer;
+    Detail : String;
 begin
+    Result := '';
+    Manager := nil;
+    try
+        Manager := Board.GetExpressionManager;
+        if Manager = nil then Exit;
+        if not Manager.IsExpressionValid(Expr, Board, Row, Col, Detail) then
+        begin
+            if Detail = '' then Detail := 'The PCB query expression is invalid';
+            Result := 'Altium could not read the expression: ' + Detail;
+        end;
+    except
+        Manager := nil;
+        Result := '';
+    end;
+end;
+
+procedure QuerySelectByProcess(Expr: String);
+var
+    i : Integer;
+    Quoted : Boolean;
+    ProcessExpr : String;
+begin
+    ProcessExpr := Expr;
+    if Pos('|', Expr) > 0 then
+    begin
+        // A raw vertical bar separates PCB process parameters. Altium
+        // accepts adjacent Pascal string fragments inside its expressions.
+        Quoted := False;
+        ProcessExpr := '';
+        i := 1;
+        while i <= Length(Expr) do
+        begin
+            if Expr[i] = '''' then Quoted := not Quoted;
+            if Expr[i] = '|' then
+            begin
+                if Quoted then ProcessExpr := ProcessExpr + '''#124'''
+                else
+                begin
+                    ProcessExpr := ProcessExpr + ' Or ';
+                    if i < Length(Expr) then
+                        if Expr[i + 1] = '|' then i := i + 1;
+                end;
+            end
+            else ProcessExpr := ProcessExpr + Expr[i];
+            i := i + 1;
+        end;
+    end;
     ResetParameters;
-    AddStringParameter('Clear', 'True');
+    AddStringParameter('Apply', 'True');
+    AddStringParameter('Expr', ProcessExpr);
+    AddStringParameter('Select', 'True');
+    AddStringParameter('Mask', 'False');
+    AddStringParameter('Dim', 'False');
+    AddStringParameter('Zoom', 'False');
+    AddStringParameter('ClearExisting', 'True');
     RunProcess('PCB:RunQuery');
 end;
 
-// The objects Expr matches, in Found; the selection is left empty
-procedure RunBoardQuery(Board: IPCB_Board; Expr: String; Found: TInterfaceList);
+// The objects Expr matches, in Found; the selection is left empty.
+function RunBoardQuery(Board: IPCB_Board; Expr: String; Found: TInterfaceList): String;
 var
+    Manager : Variant;
     i : Integer;
 begin
+    Result := QuerySyntaxError(Board, Expr, Manager);
+    if Result <> '' then Exit;
     Board.SelectedObjects_Clear;
     try
-        ResetParameters;
-        AddStringParameter('Apply', 'True');
-        AddStringParameter('Expr', Expr);
-        AddStringParameter('Select', 'True');
-        RunProcess('PCB:RunQuery');
+        if Manager <> nil then Manager.HighlightByExpression(Expr, Board, MkSet(eHighlight_Select))
+        else QuerySelectByProcess(Expr);
         for i := 0 to Board.SelectecObjectCount - 1 do
             Found.Add(Board.SelectecObject[i]);
     finally
         Board.SelectedObjects_Clear;
-        QueryClearFilter(0);
     end;
 end;
 
-// Selects again what a stopped query call saved in StoreFile for this board,
-// clears the filter and deletes the file. How many objects were selected,
-// or -1 when nothing was saved for this board.
-function QueryRestoreSelection(Board: IPCB_Board; StoreFile: String): Integer;
+// Compare the native selected list with the journal. A matching count alone
+// would miss the editor substituting a parent for a requested child object.
+function QuerySelectionMatches(Board: IPCB_Board; Addresses: TStringList): Boolean;
 var
-    Lines    : TStringList;
+    i : Integer;
+    Prim : IPCB_Primitive;
+begin
+    Result := False;
+    if Board.SelectecObjectCount <> Addresses.Count then Exit;
+    for i := 0 to Board.SelectecObjectCount - 1 do
+    begin
+        Prim := Board.SelectecObject[i];
+        if Addresses.IndexOf(IntToStr(Prim.I_ObjectAddress)) < 0 then Exit;
+    end;
+    Result := True;
+end;
+
+// Each live PCB instance owns its journal.
+function QuerySelectionFile(Board: IPCB_Board; StoreFile: String): String;
+begin
+    Result := ExtractFilePath(StoreFile) + 'query_selections\' +
+              IntToStr(Board.I_ObjectAddress) + '.' + IntToStr(Board.BoardID) + '.txt';
+end;
+
+// In mask mode, a directly enabled primitive is a member of the original
+// mask. Altium derives inherited membership from these objects on replay.
+function QueryDirectMaskMembers(Board: IPCB_Board; Members: TInterfaceList): Integer;
+var
+    Iterator : IPCB_BoardIterator;
+    Prim : IPCB_Primitive;
+begin
+    Result := 0;
+    Iterator := Board.BoardIterator_Create;
+    try
+        Iterator.SetState_FilterAll;
+        Iterator.AddFilter_AllLayers;
+        Iterator.AddFilter_Method(eProcessAll);
+        Prim := Iterator.FirstPCBObject;
+        while Prim <> nil do
+        begin
+            if Prim.Enabled_Direct then
+            begin
+                Result := Result + 1;
+                if Members <> nil then Members.Add(Prim);
+            end;
+            Prim := Iterator.NextPCBObject;
+        end;
+    finally
+        Board.BoardIterator_Destroy(Iterator);
+    end;
+end;
+
+// A restored count is returned only after the journal has been retired.
+function QueryApplySavedState(Board: IPCB_Board; StoreFile: String; Saved, Members: TInterfaceList; Mode: Integer): Integer;
+var
+    i : Integer;
+    Prim : IPCB_Primitive;
+    Addresses : TStringList;
+    ClearFilter : Boolean;
+begin
+    Addresses := TStringList.Create;
+    try
+        Addresses.Sorted := True;
+        // The original shared journal recorded only selection. Its interrupted
+        // PCB:RunQuery left a filter that the original recovery always cleared.
+        ClearFilter := (Mode = -1) and SameText(ExtractFileName(StoreFile), 'query_selection.txt');
+        if ClearFilter then Mode := 0
+        else if Mode = 0 then ClearFilter := Board.Highlight_GetMode <> 0;
+        Board.SelectedObjects_Clear;
+        if ClearFilter then
+        begin
+            ResetParameters;
+            AddStringParameter('Clear', 'True');
+            RunProcess('PCB:RunQuery');
+        end;
+        if Mode = 2 then
+        begin
+            for i := 0 to Members.Count - 1 do Board.AddObjectToHighlightObjectList(Members.Items[i]);
+            Board.SetState_Navigate_HighlightObjectList(MkSet(eHighlight_Filter), True);
+        end;
+        for i := 0 to Saved.Count - 1 do
+        begin
+            Prim := Saved.Items[i];
+            Addresses.Add(IntToStr(Prim.I_ObjectAddress));
+            Board.SelectedObjects_Add(Prim);
+        end;
+        Result := Board.SelectecObjectCount;
+        if not QuerySelectionMatches(Board, Addresses) then Result := -2;
+        if Mode >= 0 then
+        begin
+            // Dim controls rendering independently of the PCB Filter mask.
+            // Keep the unrestricted query's existing dim behavior.
+            if Mode <> 1 then
+                if Board.Highlight_GetMode <> Mode then Result := -2;
+            if Mode = 2 then
+            begin
+                if QueryDirectMaskMembers(Board, nil) <> Members.Count then Result := -2;
+                for i := 0 to Members.Count - 1 do
+                    if not Members.Items[i].Enabled_Direct then Result := -2;
+            end;
+        end;
+        if Result >= 0 then
+        begin
+            DeleteFile(StoreFile);
+            if FileExists(StoreFile) then Result := -3;
+        end;
+    finally
+        Addresses.Free;
+    end;
+end;
+
+function QueryStateError(Board: IPCB_Board; Status: Integer): String;
+begin
+    Result := '';
+    if Status = -2 then Result := 'Could not restore the saved PCB selection and filter mask on ' + Board.FileName;
+    if Status = -3 then Result := 'Restored the PCB selection and filter mask, but could not remove the recovery journal for ' + Board.FileName;
+    if Status = -4 then Result := 'Unrecognized PCB selection recovery journal for ' + Board.FileName;
+end;
+
+// -1 means this journal contains no selection for the current editor.
+function QueryRestoreSelectionFile(Board: IPCB_Board; StoreFile: String): Integer;
+var
+    Lines, MaskAddresses : TStringList;
     Iterator : IPCB_BoardIterator;
     Prim     : IPCB_Primitive;
+    Saved, Members : TInterfaceList;
+    i, Mode  : Integer;
+    Address  : String;
 begin
     Result := -1;
     if not FileExists(StoreFile) then Exit;
     Lines := TStringList.Create;
+    MaskAddresses := TStringList.Create;
+    Saved := TInterfaceList.Create;
+    Members := TInterfaceList.Create;
     try
         Lines.LoadFromFile(StoreFile);
-        if Lines.Count = 0 then Exit;
-        // Saved for another board: left for a query call on that board
+        if Lines.Count = 0 then
+        begin
+            Result := -4;
+            Exit;
+        end;
         if UpperCase(Lines[0]) <> UpperCase(Board.FileName) then Exit;
         Lines.Delete(0);
-        Lines.Sorted := True;
-        Result := 0;
-        Board.SelectedObjects_Clear;
-        QueryClearFilter(0);
+        Mode := -1;
         if Lines.Count > 0 then
+            if Copy(Lines[0], 1, 5) = 'MODE ' then
+            begin
+                if Lines[0] = 'MODE 0' then Mode := 0
+                else if Lines[0] = 'MODE 1' then Mode := 1
+                else if Lines[0] = 'MODE 2' then Mode := 2
+                else
+                begin
+                    Result := -4;
+                    Exit;
+                end;
+                Lines.Delete(0);
+            end;
+        // An unprefixed address is a selected object, also in legacy files.
+        MaskAddresses.Sorted := True;
+        for i := Lines.Count - 1 downto 0 do
+            if (Mode = 2) and (Copy(Lines[i], 1, 2) = 'H ') then
+            begin
+                MaskAddresses.Add(Copy(Lines[i], 3, Length(Lines[i])));
+                Lines.Delete(i);
+            end;
+        Lines.Sorted := True;
+        if Lines.Count + MaskAddresses.Count > 0 then
         begin
             Iterator := Board.BoardIterator_Create;
-            Iterator.AddFilter_ObjectSet(MkSet(eArcObject, ePadObject, eViaObject, eTrackObject, eTextObject,
-                eFillObject, eComponentObject, ePolyObject, eRegionObject, eDimensionObject, eComponentBodyObject));
-            Iterator.AddFilter_LayerSet(AllLayers);
-            Iterator.AddFilter_Method(eProcessAll);
-            Prim := Iterator.FirstPCBObject;
-            while Prim <> nil do
-            begin
-                if Lines.IndexOf(IntToStr(Prim.I_ObjectAddress)) >= 0 then
+            try
+                // Include saved logical objects such as rules and classes.
+                Iterator.SetState_FilterAll;
+                Iterator.AddFilter_AllLayers;
+                Iterator.AddFilter_Method(eProcessAll);
+                Prim := Iterator.FirstPCBObject;
+                while Prim <> nil do
                 begin
-                    Prim.Selected := True;
-                    Result := Result + 1;
+                    Address := IntToStr(Prim.I_ObjectAddress);
+                    if Lines.IndexOf(Address) >= 0 then Saved.Add(Prim);
+                    if MaskAddresses.IndexOf(Address) >= 0 then Members.Add(Prim);
+                    Prim := Iterator.NextPCBObject;
                 end;
-                Prim := Iterator.NextPCBObject;
+            finally
+                Board.BoardIterator_Destroy(Iterator);
             end;
-            Board.BoardIterator_Destroy(Iterator);
+            // A stale native address can never identify a replacement for a
+            // deleted object. Keep the current selection and recovery record.
+            if (Saved.Count <> Lines.Count) or (Members.Count <> MaskAddresses.Count) then
+            begin
+                Result := -2;
+                Exit;
+            end;
         end;
-        DeleteFile(StoreFile);
+        Result := QueryApplySavedState(Board, StoreFile, Saved, Members, Mode);
     finally
+        Members.Free;
+        Saved.Free;
+        MaskAddresses.Free;
         Lines.Free;
     end;
 end;
 
+// Older releases wrote a single shared file. Recover its selection when
+// the path matches, keeping a journal for a different board intact.
+function QueryRestoreSelection(Board: IPCB_Board; StoreFile: String): Integer;
+var
+    Current : Integer;
+begin
+    Result := QueryRestoreSelectionFile(Board, StoreFile);
+    if Result < -1 then Exit;
+    Current := QueryRestoreSelectionFile(Board, QuerySelectionFile(Board, StoreFile));
+    if Current <> -1 then Result := Current;
+end;
+
 // Saves the selection in Saved and in StoreFile, first selecting again what
 // a stopped call left in StoreFile
-procedure QuerySaveSelection(Board: IPCB_Board; StoreFile: String; Saved: TInterfaceList);
+function QuerySaveSelection(Board: IPCB_Board; StoreFile: String; Saved, Members: TInterfaceList; var Mode: Integer): String;
 var
     Lines : TStringList;
     Prim  : IPCB_Primitive;
+    TempFile : String;
     i     : Integer;
 begin
-    QueryRestoreSelection(Board, StoreFile);
+    Result := QueryStateError(Board, QueryRestoreSelection(Board, StoreFile));
+    if Result <> '' then Exit;
+    try
+        Mode := Board.Highlight_GetMode;
+    except
+        Result := 'Cannot inspect the active PCB highlight mode on this installation';
+        Exit;
+    end;
+    if (Mode < 0) or (Mode > 2) then
+    begin
+        Result := 'Cannot preserve the active PCB highlight mode ' + IntToStr(Mode);
+        Exit;
+    end;
+    StoreFile := QuerySelectionFile(Board, StoreFile);
+    if FileExists(StoreFile) then
+    begin
+        Result := QueryStateError(Board, -4);
+        Exit;
+    end;
     Lines := TStringList.Create;
     try
         Lines.Add(Board.FileName);
+        Lines.Add('MODE ' + IntToStr(Mode));
         for i := 0 to Board.SelectecObjectCount - 1 do
         begin
             Prim := Board.SelectecObject[i];
             Saved.Add(Prim);
             Lines.Add(IntToStr(Prim.I_ObjectAddress));
         end;
-        Lines.SaveToFile(StoreFile);
+        if Mode = 2 then QueryDirectMaskMembers(Board, Members);
+        for i := 0 to Members.Count - 1 do Lines.Add('H ' + IntToStr(Members.Items[i].I_ObjectAddress));
+        if not DirectoryExists(ExtractFilePath(StoreFile)) then ForceDirectories(ExtractFilePath(StoreFile));
+        // Publish only a complete snapshot. A stopped write leaves a temporary
+        // file for this board instance that recovery will never replay.
+        TempFile := StoreFile + '.tmp';
+        if FileExists(TempFile) then
+            if not DeleteFile(TempFile) then
+            begin
+                Result := 'Could not remove the incomplete PCB query journal for ' + Board.FileName;
+                Exit;
+            end;
+        try
+            Lines.SaveToFile(TempFile);
+            if FileExists(StoreFile) then Result := QueryStateError(Board, -4)
+            else if not RenameFile(TempFile, StoreFile) then
+                Result := 'Could not publish the PCB query recovery journal for ' + Board.FileName;
+        finally
+            if FileExists(TempFile) then DeleteFile(TempFile);
+        end;
     finally
         Lines.Free;
     end;
-end;
-
-// Selects again what QuerySaveSelection saved, with the filter cleared
-procedure QueryEndSelection(Board: IPCB_Board; StoreFile: String; Saved: TInterfaceList);
-var
-    i : Integer;
-begin
-    Board.SelectedObjects_Clear;
-    for i := 0 to Saved.Count - 1 do
-        Saved.Items[i].Selected := True;
-    DeleteFile(StoreFile);
 end;
 
 // query_restore: the selection a stopped query call left behind
@@ -15788,6 +16035,11 @@ begin
         Exit;
     end;
     Count := QueryRestoreSelection(Board, StoreFile);
+    if Count < -1 then
+    begin
+        Result := 'ERROR: ' + QueryStateError(Board, Count);
+        Exit;
+    end;
     Props := TStringList.Create;
     try
         AddJSONBoolean(Props, 'success', True);
@@ -15999,9 +16251,10 @@ end;
 function QueryObjects(ExprMM: String; ExprMil: String; Limit: Integer; Area: String; StoreFile: String): String;
 var
     Board : IPCB_Board;
-    Found, Saved : TInterfaceList;
+    Found, Saved, Members : TInterfaceList;
     Items, Kinds, Counts, Props : TStringList;
-    Units, Expr, Kind : String;
+    Units, Expr, Kind, QueryError : String;
+    RestoreStatus, Mode : Integer;
     i, k, NoNet : Integer;
 begin
     Board := GetBoardSafe(0);
@@ -16012,19 +16265,31 @@ begin
     end;
     Found := TInterfaceList.Create;
     Saved := TInterfaceList.Create;
+    Members := TInterfaceList.Create;
     Items := TStringList.Create;
     Kinds := TStringList.Create;
     Counts := TStringList.Create;
     Props := TStringList.Create;
     try
-        QuerySaveSelection(Board, StoreFile, Saved);
+        QueryError := QuerySaveSelection(Board, StoreFile, Saved, Members, Mode);
+        if QueryError <> '' then
+        begin
+            Result := 'ERROR: ' + QueryError;
+            Exit;
+        end;
         try
             Units := QueryUnit(Board);
             if Units = 'mil' then Expr := ExprMil else Expr := ExprMM;
             Expr := QueryLayerNames(Board, Expr);
-            RunBoardQuery(Board, Expr, Found);
+            QueryError := RunBoardQuery(Board, Expr, Found);
         finally
-            QueryEndSelection(Board, StoreFile, Saved);
+            RestoreStatus := QueryApplySavedState(Board, QuerySelectionFile(Board, StoreFile), Saved, Members, Mode);
+        end;
+        if RestoreStatus < -1 then QueryError := QueryStateError(Board, RestoreStatus);
+        if QueryError <> '' then
+        begin
+            Result := 'ERROR: ' + QueryError;
+            Exit;
         end;
         QueryKeepInArea(Board, Found, Area);
         NoNet := 0;
@@ -16057,6 +16322,7 @@ begin
     finally
         Found.Free;
         Saved.Free;
+        Members.Free;
         Items.Free;
         Kinds.Free;
         Counts.Free;
@@ -16125,12 +16391,13 @@ function WhichRule(ExprAMM, ExprAMil, ExprBMM, ExprBMil, RuleName, AreaA, AreaB,
 var
     Board     : IPCB_Board;
     A, B      : TInterfaceList;
-    Saved     : TInterfaceList;
+    Saved, Members : TInterfaceList;
     Rule      : IPCB_Rule;
     Violation : IPCB_Violation;
     Kind      : Integer;
     Unary     : Boolean;
-    Units     : String;
+    Units, QueryError : String;
+    RestoreStatus, Mode : Integer;
     Props     : TStringList;
 begin
     Board := GetBoardSafe(0);
@@ -16159,20 +16426,32 @@ begin
     A := TInterfaceList.Create;
     B := TInterfaceList.Create;
     Saved := TInterfaceList.Create;
+    Members := TInterfaceList.Create;
     Props := TStringList.Create;
     try
-        QuerySaveSelection(Board, StoreFile, Saved);
+        QueryError := QuerySaveSelection(Board, StoreFile, Saved, Members, Mode);
+        if QueryError <> '' then
+        begin
+            Result := 'ERROR: ' + QueryError;
+            Exit;
+        end;
         try
             Units := QueryUnit(Board);
-            if Units = 'mil' then RunBoardQuery(Board, QueryLayerNames(Board, ExprAMil), A)
-            else RunBoardQuery(Board, QueryLayerNames(Board, ExprAMM), A);
-            if not Unary then
+            if Units = 'mil' then QueryError := RunBoardQuery(Board, QueryLayerNames(Board, ExprAMil), A)
+            else QueryError := RunBoardQuery(Board, QueryLayerNames(Board, ExprAMM), A);
+            if (QueryError = '') and not Unary then
             begin
-                if Units = 'mil' then RunBoardQuery(Board, QueryLayerNames(Board, ExprBMil), B)
-                else RunBoardQuery(Board, QueryLayerNames(Board, ExprBMM), B);
+                if Units = 'mil' then QueryError := RunBoardQuery(Board, QueryLayerNames(Board, ExprBMil), B)
+                else QueryError := RunBoardQuery(Board, QueryLayerNames(Board, ExprBMM), B);
             end;
         finally
-            QueryEndSelection(Board, StoreFile, Saved);
+            RestoreStatus := QueryApplySavedState(Board, QuerySelectionFile(Board, StoreFile), Saved, Members, Mode);
+        end;
+        if RestoreStatus < -1 then QueryError := QueryStateError(Board, RestoreStatus);
+        if QueryError <> '' then
+        begin
+            Result := 'ERROR: ' + QueryError;
+            Exit;
         end;
         QueryKeepInArea(Board, A, AreaA);
         QueryKeepInArea(Board, B, AreaB);
@@ -16204,7 +16483,7 @@ begin
             AddJSONProperty(Props, 'rule', Rule.Name);
             AddJSONProperty(Props, 'descriptor', Rule.Descriptor);
             AddJSONInteger(Props, 'priority', Rule.Priority);
-            AddJSONBoolean(Props, 'enabled', Rule.Enabled);
+        AddJSONBoolean(Props, 'enabled', Rule.DRCEnabled);
             AddJSONProperty(Props, 'scope1', Rule.Scope1Expression);
             if not Unary then AddJSONProperty(Props, 'scope2', Rule.Scope2Expression);
             if Kind = eRule_Clearance then
@@ -16232,6 +16511,7 @@ begin
         A.Free;
         B.Free;
         Saved.Free;
+        Members.Free;
         Props.Free;
     end;
 end;

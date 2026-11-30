@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Text;
 using System.Text.Json;
 using DXP;
 using PCB;
@@ -22,13 +23,12 @@ internal sealed partial class EditorCommands
         if (limit is < 0 or > 1_000_000)
             return Error("limit must be from 0 to 1,000,000");
 
-        CheckLiteralQueryTarget(parameters, mm, mil);
         var board = ResolveQueryBoard(parameters, markNativeStarted, out var failure);
         if (board is null)
             return failure!;
         mm = QueryLayerNames(board, mm);
         mil = QueryLayerNames(board, mil);
-        var engine = QueryExpressionManager(board, mm, mil);
+        var engine = QueryExpressionManager(board);
         return WithBoardQuery(board, engine, markNativeStarted, match =>
         {
             string unit = QueryEngineUnit(board, match);
@@ -83,7 +83,6 @@ internal sealed partial class EditorCommands
         var areaA = ReadQueryArea(StringParameter(parameters, "area_a"));
         var areaB = ReadQueryArea(StringParameter(parameters, "area_b"));
 
-        CheckLiteralQueryTarget(parameters, aMm, aMil, bMm, bMil);
         var board = ResolveQueryBoard(parameters, markNativeStarted, out var failure);
         if (board is null)
             return failure!;
@@ -91,7 +90,7 @@ internal sealed partial class EditorCommands
         aMil = QueryLayerNames(board, aMil);
         bMm = QueryLayerNames(board, bMm);
         bMil = QueryLayerNames(board, bMil);
-        var engine = QueryExpressionManager(board, aMm, aMil, bMm, bMil);
+        var engine = QueryExpressionManager(board);
         return WithBoardQuery(board, engine, markNativeStarted, match =>
         {
             bool mil = QueryEngineUnit(board, match) == "mil";
@@ -161,14 +160,14 @@ internal sealed partial class EditorCommands
             return Success(new { success = true, restored = false });
         if (!SameNativeObject(board, saved.Board))
         {
-            savedQuerySelections.Remove(path);
+            DiscardSavedQueryState(path);
             return Success(new { success = true, restored = false });
         }
 
         markNativeStarted();
         try
         {
-            int selected = RestoreNativeQuerySelection(path, saved, QueryView(path));
+            int selected = RestoreNativeQuerySelection(path, saved);
             return Success(new { success = true, restored = true, selected });
         }
         catch (Exception error)
@@ -186,13 +185,13 @@ internal sealed partial class EditorCommands
         {
             if (!SameNativeObject(board, prior.Board))
                 // Reopening the PCB invalidates the old editor's selection.
-                savedQuerySelections.Remove(path);
+                DiscardSavedQueryState(path);
             else
             {
                 markNativeStarted();
                 try
                 {
-                    RestoreNativeQuerySelection(path, prior, view);
+                    RestoreNativeQuerySelection(path, prior);
                 }
                 catch (Exception error)
                 {
@@ -204,10 +203,10 @@ internal sealed partial class EditorCommands
         T selection;
         try
         {
-            markNativeStarted();
             using var direct = engine is null ? null : TryOpenDirectPcbQuery(board);
             if (direct is not null)
             {
+                markNativeStarted();
                 selection = capture(expression =>
                 {
                     engine!.Validate(expression);
@@ -217,17 +216,41 @@ internal sealed partial class EditorCommands
             else
             {
                 // Older hosts evaluate queries through the editor selection.
-                var saved = new SavedQuerySelection(board, ReadNativeQuerySelection(board));
-                savedQuerySelections.Add(path, saved);
+                SavedQuerySelection? mask;
                 try
                 {
-                    selection = capture(expression => RunNativeBoardQuery(saved, view, expression, engine));
+                    mask = CapturePcbQueryMask(board);
+                }
+                catch (Exception error) when (IsUnavailablePcbInterface(error))
+                {
+                    throw new CommandUnavailable("This SDK cannot inspect the active PCB Filter mode. Run the script fallback for this board.");
+                }
+                var saved = new SavedQuerySelection(board, ReadNativeQuerySelection(board));
+                markNativeStarted();
+                savedQuerySelections.Add(path, saved);
+                if (mask is not null)
+                    savedQuerySelections.Add(QueryMaskKey(path), mask);
+                try
+                {
+                    bool firstExpression = true;
+                    selection = capture(expression =>
+                    {
+                        if (!firstExpression && mask is not null)
+                            ApplyPcbQueryMask(mask);
+                        firstExpression = false;
+                        return RunNativeBoardQuery(board, view, expression, engine);
+                    });
                 }
                 finally
                 {
-                    RestoreNativeQuerySelection(path, saved, QueryView(path));
+                    RestoreNativeQuerySelection(path, saved);
                 }
             }
+        }
+        catch (CommandUnavailable)
+        {
+            // Dispatch may retry with the script when the editor has not been changed.
+            throw;
         }
         catch (Exception error)
         {
@@ -366,22 +389,85 @@ internal sealed partial class EditorCommands
         }
     }
 
-    private int RestoreNativeQuerySelection(string path, SavedQuerySelection saved, IServerDocumentView view)
+    private int RestoreNativeQuerySelection(string path, SavedQuerySelection saved)
     {
+        var view = QueryView(path);
         var current = PCB.GlobalVars.PCBServer?.GetCurrentPCBBoard();
         if (current is null || !SameNativeObject(current, saved.Board))
             throw new InvalidOperationException("The saved query selection belongs to a different instance of the PCB editor");
+        savedQuerySelections.TryGetValue(QueryMaskKey(path), out var mask);
+        if (mask is not null && !SameNativeObject(current, mask.Board))
+            throw new InvalidOperationException("The saved query mask belongs to a different instance of the PCB editor");
 
         saved.Board.SelectedObjects_Clear();
+        // A previous implementation can leave its temporary process filter in
+        // the bootstrap journal across a hot reload.
         if (saved.FilterNeedsClear)
-            ClearNativeQueryFilter(saved, view);
+        {
+            DXP.Utils.RunCommand("PCB:RunQuery", "Clear=True", view);
+            saved.FilterNeedsClear = false;
+        }
+        if (mask is not null)
+            ApplyPcbQueryMask(mask);
         foreach (var item in saved.Objects)
-            item.SetState_Selected(true);
+            saved.Board.SelectedObjects_Add(item);
         int selected = saved.Board.GetState_SelectecObjectCount();
         if (selected != saved.Objects.Count || saved.Objects.Any(item => !item.GetState_Selected()))
             throw new InvalidOperationException("The editor selection differs from the saved objects");
-        savedQuerySelections.Remove(path);
+        DiscardSavedQueryState(path);
         return selected;
+    }
+
+    // Keep the mask beside the selection in the bootstrap-owned recovery journal.
+    // A NUL cannot occur in a document path. Both records survive a hot reload.
+    private static string QueryMaskKey(string path) => path + "\0filter-members";
+
+    private void DiscardSavedQueryState(string path)
+    {
+        savedQuerySelections.Remove(path);
+        savedQuerySelections.Remove(QueryMaskKey(path));
+    }
+
+    private static SavedQuerySelection? CapturePcbQueryMask(IPCB_Board board)
+    {
+        var mode = PcbNativeInterface<RT_PCB.IPCB_HighlightManager>(board).Highlight_GetMode();
+        // Dim uses separate visual highlights. Keep the older SDK's full-domain
+        // evaluation and selection recovery there, without replaying a filter mask.
+        if (mode is RT_PCB.TPrimitiveHighlightMode.phmNone or RT_PCB.TPrimitiveHighlightMode.phmDim)
+            return null;
+        if (mode != RT_PCB.TPrimitiveHighlightMode.phmMask)
+            throw new CommandUnavailable("The active PCB highlight mode cannot be captured for this query.");
+        return new SavedQuerySelection(board, ReadDirectQueryMask(board).ToList());
+    }
+
+    private static IEnumerable<IPCB_Primitive> ReadDirectQueryMask(IPCB_Board board)
+    {
+        var iterator = board.BoardIterator_Create();
+        try
+        {
+            // A filter can match logical objects such as rules, classes and violations.
+            iterator.SetState_FilterAll();
+            iterator.AddFilter_AllLayers();
+            iterator.AddFilter_Method(TIterationMethod.eProcessAll);
+            for (var item = iterator.FirstPCBObject(); item is not null; item = iterator.NextPCBObject())
+                if (item.GetState_Enabled_Direct())
+                    yield return item;
+        }
+        finally
+        {
+            board.BoardIterator_Destroy(ref iterator);
+        }
+    }
+
+    private static void ApplyPcbQueryMask(SavedQuerySelection mask)
+    {
+        foreach (var member in mask.Objects)
+            mask.Board.AddObjectToHighlightObjectList(member);
+        // Navigate also reinstates a mask which originally matched zero objects.
+        mask.Board.SetState_Navigate_HighlightObjectList(new EDP.THighlightMethodSet(EDP.THighlightMethod.eHighlight_Filter), true);
+        if (PcbNativeInterface<RT_PCB.IPCB_HighlightManager>(mask.Board).Highlight_GetMode() != RT_PCB.TPrimitiveHighlightMode.phmMask ||
+            mask.Objects.Any(item => !item.GetState_Enabled_Direct()) || ReadDirectQueryMask(mask.Board).Count() != mask.Objects.Count)
+            throw new InvalidOperationException("The restored PCB Filter mask differs from its saved membership");
     }
 
     private static List<IPCB_Primitive> ReadNativeQuerySelection(IPCB_Board board)
@@ -394,83 +480,70 @@ internal sealed partial class EditorCommands
         return selection;
     }
 
-    private static List<IPCB_Primitive> RunNativeBoardQuery(SavedQuerySelection saved, IServerDocumentView view,
+    private static List<IPCB_Primitive> RunNativeBoardQuery(IPCB_Board board, IServerDocumentView view,
         string expression, PcbExpressionManager? engine)
     {
-        saved.Board.SelectedObjects_Clear();
-        try
+        if (engine is not null)
         {
-            if (engine is not null)
-                engine.Select(expression);
+            engine.Validate(expression);
+            board.SelectedObjects_Clear();
+            engine.Manager.HighlightByExpression(expression, engine.Board,
+                new RT_Workspace.THighlightMethodSet(RT_Workspace.THighlightMethod.eHighlight_Select));
+            return ReadNativeQuerySelection(board);
+        }
+        // The full-domain process also matches classes, rules and violations.
+        var arguments = new ParameterList();
+        arguments.AddParameter("Apply", "True");
+        arguments.AddParameter("ClearExisting", "True");
+        arguments.AddParameter("Select", "True");
+        arguments.AddParameter("Mask", "False");
+        arguments.AddParameter("Dim", "False");
+        arguments.AddParameter("Zoom", "False");
+        arguments.AddParameter("Expr", QueryProcessExpression(expression));
+        board.SelectedObjects_Clear();
+        DXP.Utils.RunCommand("PCB:RunQuery", arguments.ToString(), view);
+        return ReadNativeQuerySelection(board);
+    }
+
+    private static string QueryProcessExpression(string expression)
+    {
+        if (!expression.Contains('|'))
+            return expression;
+        // PCB:RunQuery treats a pipe as a process-parameter delimiter. The
+        // query parser accepts adjacent string fragments such as 'A'#124'B'.
+        var result = new StringBuilder(expression.Length);
+        bool quoted = false;
+        for (int i = 0; i < expression.Length; i++)
+        {
+            char c = expression[i];
+            if (c == '\'')
+                quoted = !quoted;
+            if (c != '|')
+                result.Append(c);
+            else if (quoted)
+                result.Append("'#124'");
             else
             {
-                saved.FilterNeedsClear = true;
-                var arguments = new ParameterList();
-                arguments.AddParameter("Apply", "True");
-                arguments.AddParameter("Expr", expression);
-                arguments.AddParameter("Select", "True");
-                DXP.Utils.RunCommand("PCB:RunQuery", arguments.ToString(), view);
+                if (i + 1 < expression.Length && expression[i + 1] == '|')
+                    i++;
+                result.Append(" Or ");
             }
-            return ReadNativeQuerySelection(saved.Board);
         }
-        finally
-        {
-            saved.Board.SelectedObjects_Clear();
-            if (saved.FilterNeedsClear)
-                ClearNativeQueryFilter(saved, view);
-        }
+        return result.ToString();
     }
 
-    private static void ClearNativeQueryFilter(SavedQuerySelection saved, IServerDocumentView view)
-    {
-        DXP.Utils.RunCommand("PCB:RunQuery", "Clear=True", view);
-        saved.FilterNeedsClear = false;
-    }
-
-    private void CheckLiteralQueryTarget(JsonElement parameters, params string[] expressions)
-    {
-        if (!expressions.Any(expression => expression.Contains('|')))
-            return;
-        // A literal separator requires the native model interface before focus or selection can change.
-        var server = PCB.GlobalVars.PCBServer;
-        string requested = StringParameter(parameters, "board_path").Trim();
-        var current = server?.GetCurrentPCBBoard();
-        var board = requested.Length == 0 || ProjectPathsMatch(current?.GetState_FileName(), requested)
-            ? current : server?.GetPCBBoardByPath(requested);
-        if (board is not null && (requested.Length == 0 || ProjectPathsMatch(board.GetState_FileName(), requested)) &&
-            string.Equals(Path.GetExtension(board.GetState_FileName()), ".PcbDoc", StringComparison.OrdinalIgnoreCase))
-            _ = GetQueryExpressionManager(board);
-        // An unopened PCB has no expression manager to inspect. The exact editor
-        // is checked after opening, when the request is already marked started.
-    }
-
-    private static PcbExpressionManager? QueryExpressionManager(IPCB_Board board, params string[] expressions)
-    {
-        try
-        {
-            return GetQueryExpressionManager(board);
-        }
-        catch (CommandUnavailable) when (!expressions.Any(expression => expression.Contains('|')))
-        {
-            // Older SDKs can still run expressions representable in a PCB process parameter list.
-            return null;
-        }
-    }
-
-    private static PcbExpressionManager GetQueryExpressionManager(IPCB_Board board)
+    private static PcbExpressionManager? QueryExpressionManager(IPCB_Board board)
     {
         try
         {
             var nativeBoard = PcbNativeInterface<RT_PCB.IPCB_Board>(board);
             var manager = PcbNativeInterface<RT_PCB.IPCB_BoardEx>(board).GetExpressionManager();
-            if (manager is null)
-                throw new CommandUnavailable("The installed SDK returned no PCB expression manager");
-            return new PcbExpressionManager(nativeBoard, manager);
+            return manager is null ? null : new PcbExpressionManager(nativeBoard, manager);
         }
         catch (Exception error) when (IsUnavailablePcbInterface(error))
         {
             CSharpPlugin.SdkStartupLog.Write($"PCB expression manager unavailable: {error.Message}");
-            throw new CommandUnavailable("The installed SDK has no expression manager for literal PCB query text");
+            return null;
         }
     }
 
@@ -482,13 +555,6 @@ internal sealed partial class EditorCommands
         {
             if (!Manager.IsExpressionValid(expression, Board, out _, out _, out string error))
                 throw new PcbExpressionError(string.IsNullOrEmpty(error) ? "The native PCB expression is invalid." : error);
-        }
-
-        internal void Select(string expression)
-        {
-            Validate(expression);
-            Manager.HighlightByExpression(expression, Board,
-                new RT_Workspace.THighlightMethodSet(RT_Workspace.THighlightMethod.eHighlight_Select));
         }
     }
 

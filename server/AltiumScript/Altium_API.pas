@@ -1127,7 +1127,9 @@ end;
 // stopped query left behind can be restored.
 function ExecuteQuery(CommandName: String; RequestData: TStringList): String;
 var
-    StoreFile : String;
+    StoreFile, ContextMode : String;
+    Board : IPCB_Board;
+    ContextProps : TStringList;
 begin
     StoreFile := ROOT_DIR + 'query_selection.txt';
     if CommandName = 'query_objects' then
@@ -1141,6 +1143,20 @@ begin
                             RequestText(RequestData, 'area_a', ''), RequestText(RequestData, 'area_b', ''), StoreFile)
     else
         Result := QueryRestore(StoreFile);
+    ContextMode := RequestText(RequestData, 'query_journal_context', '');
+    if (ContextMode = '') or (Copy(Result, 1, 1) <> '{') then Exit;
+    // Report the exact native owner while the same query still holds the UI.
+    Board := PCBServer.GetCurrentPCBBoard;
+    if Board = nil then Exit;
+    ContextProps := TStringList.Create;
+    try
+        AddJSONProperty(ContextProps, 'board', Board.FileName);
+        AddJSONProperty(ContextProps, 'current', ExtractFileName(QuerySelectionFile(Board, StoreFile)));
+        if ContextMode = 'open' then ContextProps.Add('"inventory": ' + ListOpenDocuments(0));
+        Result := '{"query_journal_context": ' + BuildJSONObject(ContextProps) + ',' + Copy(Result, 2, Length(Result));
+    finally
+        ContextProps.Free;
+    end;
 end;
 
 // Extract the create symbols batch logic

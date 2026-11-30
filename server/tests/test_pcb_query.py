@@ -6,7 +6,9 @@ Run from server/:  python -m unittest tests.test_pcb_query -v
 import asyncio
 import os
 import sys
+import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."))
@@ -250,7 +252,97 @@ class WatchedCommandTest(unittest.TestCase):
         self.assertEqual(stops, [])
 
 
+class QueryJournalTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        import main
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.root = Path(temporary.name)
+        exchange = mock.patch.object(main, "EXCHANGE_DIR", self.root)
+        exchange.start()
+        self.addCleanup(exchange.stop)
+        self.directory = self.root / "query_selections"
+        self.directory.mkdir()
+        self.board = self.root / "Board.PcbDoc"
+        self.bridge = main.AltiumBridge()
+        self.bridge.config.script_path = str(main.DEFAULT_SCRIPT_PATH)
+        self.bridge._try_managed_locked = mock.AsyncMock(return_value=None)
+        self.bridge._single_query_editor = mock.Mock(return_value=1234)
+
+    def journal(self, name, board, addresses="MODE 2\n123\nH 456\n"):
+        import main
+        path = self.directory / name
+        main.write_altium_text(path, f"{board}\n{addresses}")
+        return path
+
+    async def query(self, *, explicit=True, success=True, open_boards=None, reported_board=None):
+        context = {"board": str(reported_board or self.board), "current": "56.78.txt"}
+        if open_boards is not None:
+            context["inventory"] = {"success": True, "documents": [{"path": str(p)} for p in open_boards]}
+        response = {"success": success, "result": {
+            "success": success, "board": str(self.board), "query_journal_context": context}}
+        self.bridge._execute_command_locked = mock.AsyncMock(return_value=response)
+        params = {"board_path": str(self.board)} if explicit else {}
+        result = await self.bridge._execute_under_owner("query_objects", params)
+        self.assertNotIn("query_journal_context", result["result"])
+        sent = self.bridge._execute_command_locked.await_args.args[1]
+        self.assertEqual(sent["query_journal_context"], "current" if explicit else "open")
+
+    async def test_reopened_board_retires_only_superseded_journal(self):
+        import main
+        stale = self.journal("12.34.txt", self.board)
+        live = self.journal("23.45.txt", self.root / "Other.PcbDoc")
+        self.assertTrue(main._script_query_recovery_pending({"board_path": str(self.board)}))
+        await self.query()
+        self.assertFalse(stale.exists())
+        self.assertTrue(live.exists())
+        self.assertFalse(main._script_query_recovery_pending({"board_path": str(self.board)}))
+
+    async def test_implicit_query_retires_closed_boards_and_keeps_unrelated_or_malformed_records(self):
+        opened = self.root / "Other.PcbDoc"
+        closed = self.journal("10.1.txt", self.root / "Closed.PcbDoc")
+        kept = [self.journal("20.1.txt", opened), self.journal("56.78.txt", self.board),
+                self.journal("30.1.txt", self.board, "partial address"), self.journal("foreign.txt", self.board)]
+        await self.query(explicit=False, open_boards=[self.board, opened])
+        self.assertFalse(closed.exists())
+        self.assertTrue(all(p.exists() for p in kept))
+
+    async def test_failed_query_or_uncertain_owner_retains_recovery_journal(self):
+        stale = self.journal("12.34.txt", self.board)
+        await self.query(success=False)
+        self.assertTrue(stale.exists())
+        await self.query(reported_board=self.root / "Different.PcbDoc")
+        self.assertTrue(stale.exists())
+        self.bridge._single_query_editor.side_effect = [1234, None]
+        await self.query()
+        self.assertTrue(stale.exists())
+
+    async def test_only_recognized_highlight_modes_and_legacy_selections_are_retired(self):
+        valid = ("", "-1\n2", "MODE 0", "MODE 1\n-1", "MODE 2", "MODE 2\n123\nH -456")
+        invalid = ("MODE 3", "MODE 0\nH 1", "MODE 1\nH 1", "H 2", "M 2", "MODE 2\nH ",
+                   "MODE 2\nM 1", "123\nMODE 2", "MODE 2\nMODE 2", "MODE 2\nH 1x")
+        stale = [self.journal(f"1.{i}.txt", self.board, body) for i, body in enumerate(valid)]
+        kept = [self.journal(f"2.{i}.txt", self.board, body) for i, body in enumerate(invalid)]
+        await self.query()
+        self.assertFalse(any(p.exists() for p in stale))
+        self.assertTrue(all(p.exists() for p in kept))
+
+
 class RunQueryTest(unittest.TestCase):
+    def test_script_recovery_is_routed_to_the_board_owning_the_journal(self):
+        import main
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(main, "EXCHANGE_DIR", Path(tmp)):
+            board = Path(tmp) / "First.PcbDoc"
+            other = Path(tmp) / "Second.PcbDoc"
+            directory = Path(tmp) / "query_selections"
+            directory.mkdir()
+            main.write_altium_text(directory / "12.34.txt", f"{board}\n234\n")
+            self.assertTrue(main._script_query_recovery_pending({"board_path": str(board)}))
+            self.assertTrue(main._script_query_recovery_pending({}))
+            self.assertFalse(main._script_query_recovery_pending({"board_path": str(other)}))
+            main.write_altium_text(Path(tmp) / "query_selection.txt", f"{other}\n567\n")
+            self.assertTrue(main._script_query_recovery_pending({"board_path": str(other)}))
+
     def run_query(self, replies, dialog=None, managed_pid=None):
         import main
         calls = []

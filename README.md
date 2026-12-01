@@ -1106,6 +1106,38 @@ identifies native calls served by the managed adapter by process and build.
 Use the same installer with `-Action Uninstall` while Altium is closed to remove
 the local registration and installed extension files.
 
+#### Background reads with Windows locked or another application in front
+
+Start the managed SDK bridge in the running Altium instance. Add a second stdio
+MCP server to your client using the same Python launcher and working copy as
+the regular server, with `--background` after the path to `start_server.py`.
+
+```json
+{
+  "mcpServers": {
+    "altium-background": {
+      "command": "python",
+      "args": ["D:/path/to/altium-mcp/start_server.py", "--background"]
+    }
+  }
+}
+```
+
+Run both processes in the same signed-in Windows session and keep the machine
+awake. The background profile lists open documents, inspects the active PCB or
+schematic library, and reads the active PCB's board summary, nets, or layer
+stackup. `get_altium_command_status` reports pending work. These tools use the
+managed adapter and the shared command lock. If the adapter declines a read,
+the request ends there. A timed-out read keeps its receipt until the adapter
+confirms its outcome.
+
+On Altium Designer 26.11.1.28, the profile listed two open documents and read
+the three-entry active library while Windows remained locked. In a separate
+unlocked run, the other application retained keyboard focus and mouse capture.
+To repeat either check, run `python -B dev/check_background_reads.py locked --wait 120`
+or use `background` in place of `locked`. The probe waits for the chosen state
+and writes the correlated SDK receipts under `generated/`.
+
 #### Develop with Altium hot reload
 
 Use PowerShell 7 and the .NET SDK for the installation you are testing. The

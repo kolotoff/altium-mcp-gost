@@ -5,6 +5,8 @@ Two roles in one file:
   python start_server.py           the LAUNCHER Claude Desktop runs. Makes
                                    sure a ready venv exists, then execs
                                    server/main.py inside it.
+  python start_server.py --background
+                                   Launch the managed background read profile.
   python start_server.py --build   the BUILDER. Creates the venv and installs
                                    the pinned requirements, then exits.
 
@@ -408,10 +410,11 @@ if __name__ == "__main__":
         sys.exit(build_main())
     venv_python = ensure_venv()
     server_path = str(SCRIPT_DIR / "server" / "main.py")
+    server_args = ["--background"] if "--background" in sys.argv[1:] else []
     # main.py keeps config.json in the same per-user folder; hand it the
     # resolved location so the two can never disagree.
     env = dict(os.environ, ALTIUM_MCP_HOME=str(DATA_DIR))
     flags = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     # Pass the MCP client's pipes explicitly because the child has its own console.
-    sys.exit(subprocess.call([venv_python, server_path], env=env, creationflags=flags,
+    sys.exit(subprocess.call([venv_python, server_path, *server_args], env=env, creationflags=flags,
                              stdin=sys.stdin, stdout=sys.stdout, stderr=sys.stderr))

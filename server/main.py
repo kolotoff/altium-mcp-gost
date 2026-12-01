@@ -275,8 +275,14 @@ def _lift_failed_result(response: Dict[str, Any]) -> Dict[str, Any]:
     return response
 
 
-# Initialize FastMCP server
-mcp = FastMCP("AltiumMCP", instructions="Altium integration through the Model Context Protocol")
+# These managed handlers read the current editor without opening or activating a view.
+BACKGROUND_READS = frozenset({
+    "list_open_documents", "inspect_library_components", "get_board_summary",
+    "get_all_nets", "get_pcb_layer_stackup",
+})
+BACKGROUND_PROFILE = __name__ == "__main__" and "--background" in sys.argv[1:]
+mcp = FastMCP("Altium background reads" if BACKGROUND_PROFILE else "AltiumMCP",
+              instructions="Altium integration through the Model Context Protocol")
 
 READ_ONLY = ToolAnnotations(readOnlyHint=True)
 _resident_workflow: ContextVar[Optional[str]] = ContextVar("resident_workflow", default=None)
@@ -295,6 +301,10 @@ def _tool(read_only: bool = False):
     register = mcp.tool(annotations=READ_ONLY if read_only else None, structured_output=False)
 
     def decorate(fn):
+        if BACKGROUND_PROFILE:
+            if fn.__name__ in BACKGROUND_READS or fn.__name__ == "get_altium_command_status":
+                return register(fn)
+            return fn
         group = script_bundle.RESIDENT_WORKFLOW_BY_TOOL.get(fn.__name__)
         if group is None:
             return register(fn)
@@ -1644,8 +1654,54 @@ class AltiumBridge:
             logger.error(f"Error launching Altium: {e}")
             return False
 
-# Create a global bridge instance
-altium_bridge = AltiumBridge()
+class BackgroundReadBridge(AltiumBridge):
+    """Use only audited SDK reads and the ordinary shared command ownership."""
+
+    def __init__(self):
+        super().__init__()
+        self._managed_enabled = True
+
+    async def _previous_read_finished(self):
+        # Normal reconciliation can start a script to finish a routing inventory.
+        if self._routing_inventory_receipt.is_file():
+            return False
+        receipt = self._pending.load()
+        if receipt is None:
+            return True
+        if receipt.get("transport") != "managed" or receipt.get("command") not in BACKGROUND_READS:
+            return False
+        request_id = receipt["request_id"]
+        result = self._pending.archived_response(request_id)
+        if result is None or result.get("execution_state") == "unknown":
+            result = await self._managed.response(self.config.altium_exe_path, receipt)
+        if not result or result.get("request_id") != request_id or result.get("execution_state") == "unknown":
+            return False
+        self._pending.archive(receipt, result)
+        return True
+
+    async def _execute_command(self, command, params, timeout, watcher, preflight=None):
+        if command not in BACKGROUND_READS or watcher is not None or preflight is not None:
+            return {"success": False, "execution_state": "not_started",
+                    "error": "This operation is unavailable in the background profile."}
+        async with self._command_lock:
+            if not await self._exchange_lock.acquire(LOCK_TIMEOUT):
+                return {"success": False, "execution_state": "not_started", "error": "The Altium command channel is busy."}
+            try:
+                if not await self._previous_read_finished():
+                    return {"success": False, "execution_state": "not_started",
+                            "error": "Resolve the outstanding Altium command before starting a background read."}
+                response = await self._try_managed_locked(command, params, min(timeout, 20))
+                if response is None:
+                    return {"success": False, "execution_state": "not_started",
+                            "error": "The managed adapter could not serve this read. Check the adapter and active document."}
+                return _lift_failed_result(response)
+            except (OSError, ValueError) as error:
+                return {"success": False, "execution_state": "inspect_pending_receipt", "error": str(error)}
+            finally:
+                self._exchange_lock.release()
+
+
+altium_bridge = BackgroundReadBridge() if BACKGROUND_PROFILE else AltiumBridge()
 globals().update(register_routing_tools(_tool, altium_bridge))
 
 @_tool(read_only=True)
